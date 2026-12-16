@@ -19,13 +19,16 @@ import java.util.TreeMap;
 
 /** Reads traces back from Tempo's HTTP API. */
 final class TempoClient {
+  record Link(String traceId, String spanId) {}
+
   record Span(
       String traceId,
       String spanId,
       String parentSpanId,
       String name,
       String serviceName,
-      Map<String, String> attributes) {}
+      Map<String, String> attributes,
+      List<Link> links) {}
 
   private static final ObjectMapper JSON = new ObjectMapper();
   private final HttpClient http = HttpClient.newHttpClient();
@@ -86,6 +89,10 @@ final class TempoClient {
           for (JsonNode attribute : span.path("attributes")) {
             attributes.put(attribute.get("key").asText(), attributeValue(attribute));
           }
+          List<Link> links = new ArrayList<>();
+          for (JsonNode link : span.path("links")) {
+            links.add(new Link(hexId(link.path("traceId").asText()), hexId(link.path("spanId").asText())));
+          }
           spans.add(
               new Span(
                   hexId(span.path("traceId").asText(traceId)),
@@ -93,7 +100,8 @@ final class TempoClient {
                   hexId(span.path("parentSpanId").asText()),
                   span.path("name").asText(),
                   service,
-                  attributes));
+                  attributes,
+                  links));
         }
       }
     }

@@ -1,6 +1,7 @@
 package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.incubator.config.DeclarativeConfigProperties;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.api.trace.SpanContext;
@@ -8,6 +9,7 @@ import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.TextMapSetter;
+import io.opentelemetry.instrumentation.api.incubator.config.internal.DeclarativeConfigUtil;
 import io.opentelemetry.javaagent.bootstrap.Java8BytecodeBridge;
 import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.processor.ProcessSession;
@@ -24,16 +26,35 @@ public final class ProcessSessionSingletons {
   private static final Logger logger =
       Logger.getLogger(ProcessSessionSingletons.class.getName());
   static Tracer tracer = GlobalOpenTelemetry.getTracer("nifi");
-  // TODO: AgentInstrumentationConfig was removed from the Java agent. These lists are empty
-  // placeholders until config is re-implemented. See SPEC.md.
-  // Previous config key: otel.instrumentation.nifi.external-propagation-processors (default: GetWMQ)
-  static List<String> externalPropagationProcessors = Collections.emptyList();
 
-  // Previous config key: otel.instrumentation.nifi.use-links-processors (default: empty)
-  static List<String> useLinksProcessors = Collections.emptyList();
+  // Replaces the removed AgentInstrumentationConfig. The agent maps the declarative names below to
+  // the documented system properties / environment variables, e.g.
+  // external_propagation_processors <-> otel.instrumentation.nifi.external-propagation-processors
+  // (OTEL_INSTRUMENTATION_NIFI_EXTERNAL_PROPAGATION_PROCESSORS), and it also reads them from the
+  // declarative configuration file under instrumentation/development: java: nifi:.
+  private static final DeclarativeConfigProperties config =
+      DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi");
 
-  // Previous config key: otel.instrumentation.nifi.external-propagation-thread-prefixes (default: ListenHTTP)
-  static List<String> externalPropagationThreadPrefixes = Collections.emptyList();
+  static List<String> externalPropagationProcessors =
+      config.getScalarList(
+          "external_propagation_processors", String.class, Collections.singletonList("GetWMQ"));
+
+  static List<String> useLinksProcessors =
+      config.getScalarList("use_links_processors", String.class, Collections.emptyList());
+
+  static List<String> externalPropagationThreadPrefixes =
+      config.getScalarList(
+          "external_propagation_thread_prefixes", String.class, Collections.singletonList("ListenHTTP"));
+
+  static {
+    logger.info(
+        "NiFi instrumentation config: external-propagation-processors="
+            + externalPropagationProcessors
+            + ", use-links-processors="
+            + useLinksProcessors
+            + ", external-propagation-thread-prefixes="
+            + externalPropagationThreadPrefixes);
+  }
 
   private ProcessSessionSingletons() {}
 

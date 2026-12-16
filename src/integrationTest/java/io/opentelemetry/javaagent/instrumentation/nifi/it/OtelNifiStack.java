@@ -23,6 +23,7 @@ final class OtelNifiStack implements AutoCloseable {
   private final ComposeContainer compose;
   private final Map<String, List<String>> logs = new java.util.LinkedHashMap<>();
   private final int nifiPort = freePort();
+  private final int listenHttpPort = freePort();
   private final int tempoPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
@@ -34,6 +35,7 @@ final class OtelNifiStack implements AutoCloseable {
             .withEnv(
                 Map.of(
                     "NIFI_PORT", String.valueOf(nifiPort),
+                    "LISTEN_HTTP_PORT", String.valueOf(listenHttpPort),
                     "TEMPO_PORT", String.valueOf(tempoPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
@@ -51,6 +53,10 @@ final class OtelNifiStack implements AutoCloseable {
 
   URI nifiUri() {
     return URI.create("http://localhost:" + nifiPort);
+  }
+
+  URI listenHttpUri() {
+    return URI.create("http://localhost:" + listenHttpPort);
   }
 
   URI tempoUri() {

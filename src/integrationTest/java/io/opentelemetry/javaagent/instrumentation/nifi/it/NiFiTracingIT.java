@@ -3,15 +3,13 @@ package io.opentelemetry.javaagent.instrumentation.nifi.it;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-import io.opentelemetry.javaagent.instrumentation.nifi.it.NiFiClient.Processor;
+import io.opentelemetry.javaagent.instrumentation.nifi.it.Flows.Flow;
 import io.opentelemetry.javaagent.instrumentation.nifi.it.TempoClient.Span;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -21,15 +19,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 /**
- * Runs NiFi 1.22 with the OpenTelemetry Java agent and this extension, as described in README.md,
- * builds small flows through the NiFi REST API and checks the resulting spans in Tempo.
+ * Runs NiFi 1.22 with the OpenTelemetry Java agent and this extension, as described in README.md
+ * (see docker/nifi/bootstrap-otel.conf for the extension options used here), runs the flows from
+ * {@link Flows} and checks the resulting spans in Tempo.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class NiFiTracingIT {
-  private static final String GENERATE = "org.apache.nifi.processors.standard.GenerateFlowFile";
-  private static final String UPDATE_ATTRIBUTE = "org.apache.nifi.processors.attributes.UpdateAttribute";
-  private static final String LOG_ATTRIBUTE = "org.apache.nifi.processors.standard.LogAttribute";
-
   private OtelNifiStack stack;
   private NiFiClient nifi;
   private TempoClient tempo;
@@ -75,50 +70,29 @@ class NiFiTracingIT {
   /** Generate -> UpdateAttribute -> LogAttribute must give one trace, one span per processor. */
   @Test
   void everyProcessorInAFlowGetsASpanInTheSameTrace() {
-    String id = shortId();
-    String group = "group-" + id;
-    String generateName = "Generate-" + id;
-    String updateName = "Update-" + id;
-    String logName = "Log-" + id;
-
-    String groupId = nifi.createProcessGroup(nifi.rootGroupId(), group);
-    Processor generate =
-        nifi.createProcessor(
-            groupId, GENERATE, generateName, Map.of("File Size", "10 B"), List.of(), "2 sec");
-    Processor update =
-        nifi.createProcessor(
-            groupId,
-            UPDATE_ATTRIBUTE,
-            updateName,
-            Map.of("test.attr", "hello"),
-            List.of("failure"),
-            "0 sec");
-    Processor log =
-        nifi.createProcessor(groupId, LOG_ATTRIBUTE, logName, Map.of(), List.of("success"), "0 sec");
-    nifi.connect(groupId, generate, update, "success");
-    nifi.connect(groupId, update, log, "success");
-
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "chain", suffix);
     List<Span> spans;
-    nifi.setGroupState(groupId, "RUNNING");
     try {
-      spans = awaitTrace(generateName, spansNamed(generateName, updateName, logName));
+      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
     } finally {
-      nifi.setGroupState(groupId, "STOPPED");
+      Flows.stop(nifi, flow);
     }
 
-    Span generated = byComponent(spans, generateName);
-    Span updated = byComponent(spans, updateName);
-    Span logged = byComponent(spans, logName);
+    Span generated = byComponent(spans, "Generate" + suffix);
+    Span updated = byComponent(spans, "Update" + suffix);
+    Span logged = byComponent(spans, "Log" + suffix);
 
-    assertThat(generated.name()).isEqualTo("GenerateFlowFile:" + generateName);
-    assertThat(updated.name()).isEqualTo("UpdateAttribute:" + updateName);
-    assertThat(logged.name()).isEqualTo("LogAttribute:" + logName);
+    assertThat(generated.name()).isEqualTo("GenerateFlowFile:Generate" + suffix);
+    assertThat(updated.name()).isEqualTo("UpdateAttribute:Update" + suffix);
+    assertThat(logged.name()).isEqualTo("LogAttribute:Log" + suffix);
     assertThat(List.of(generated, updated, logged)).allSatisfy(span -> {
       assertThat(span.serviceName()).isEqualTo("nifi");
-      assertThat(span.attributes()).containsEntry("nifi.processgroup.name", group);
+      assertThat(span.attributes()).containsEntry("nifi.processgroup.name", flow.groupName());
     });
     assertThat(generated.attributes())
-        .containsEntry("nifi.component.id", generate.id())
+        .containsEntry("nifi.component.id", flow.entry().id())
         .containsEntry("nifi.component.type", "GenerateFlowFile")
         .containsEntry("nifi.relationship.target", "success");
     assertThat(updated.attributes()).containsEntry("nifi.attributes.test.attr", "hello");
@@ -132,41 +106,128 @@ class NiFiTracingIT {
   /** README "Tags Options": a processor with NoOTEL in its name is not traced. */
   @Test
   void processorTaggedNoOtelGetsNoSpan() {
-    String id = shortId();
-    String generateName = "Generate-" + id;
-    String silentName = "Silent-NoOTEL-" + id;
-    String logName = "Log-" + id;
-
-    String groupId = nifi.createProcessGroup(nifi.rootGroupId(), "group-" + id);
-    Processor generate =
-        nifi.createProcessor(
-            groupId, GENERATE, generateName, Map.of("File Size", "10 B"), List.of(), "2 sec");
-    Processor silent =
-        nifi.createProcessor(
-            groupId, UPDATE_ATTRIBUTE, silentName, Map.of(), List.of("failure"), "0 sec");
-    Processor log =
-        nifi.createProcessor(groupId, LOG_ATTRIBUTE, logName, Map.of(), List.of("success"), "0 sec");
-    nifi.connect(groupId, generate, silent, "success");
-    nifi.connect(groupId, silent, log, "success");
-
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "no-otel", suffix);
     List<Span> spans;
-    nifi.setGroupState(groupId, "RUNNING");
     try {
-      spans = awaitTrace(generateName, spansNamed(generateName, logName));
+      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Log" + suffix));
     } finally {
-      nifi.setGroupState(groupId, "STOPPED");
+      Flows.stop(nifi, flow);
     }
 
-    assertThat(spans).extracting(span -> span.attributes().get("nifi.component.name"))
-        .doesNotContain(silentName);
-    assertThat(tempo.search("{ span.nifi.component.name = \"" + silentName + "\" }")).isEmpty();
+    String silent = "Silent-NoOTEL" + suffix;
+    assertThat(spans)
+        .extracting(span -> span.attributes().get("nifi.component.name"))
+        .doesNotContain(silent);
+    assertThat(tempo.search("{ span.nifi.component.name = \"" + silent + "\" }")).isEmpty();
   }
 
-  private static String shortId() {
-    return UUID.randomUUID().toString().substring(0, 8);
+  /** The values from docker/nifi/bootstrap-otel.conf, not the built-in defaults, are in effect. */
+  @Test
+  void extensionOptionsAreReadFromConfiguration() {
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "chain", suffix);
+    try {
+      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      // the extension logs its settings when the first flow file is handled
+      await("extension config log line")
+          .atMost(Duration.ofMinutes(1))
+          .until(() -> stack.logLines("nifi").stream().anyMatch(l -> l.contains("NiFi instrumentation config")));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+    assertThat(stack.logLines("nifi"))
+        .anyMatch(
+            line ->
+                line.contains(
+                    "external-propagation-processors=[TestProcessorA, TestProcessorB],"
+                        + " use-links-processors=[SplitText],"
+                        + " external-propagation-thread-prefixes=[Listen]"));
   }
 
-  private static Predicate<List<Span>> spansNamed(String... componentNames) {
+  /**
+   * external-propagation-thread-prefixes: ListenHTTP handles requests on its own threads, where the
+   * span of the incoming HTTP request is current. With the prefix configured, the flow file span
+   * continues the trace of the caller's traceparent header, and is named after the prefix.
+   */
+  @Test
+  void listenHttpContinuesTheCallersTrace() {
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "listen-http", suffix);
+    List<Span> spans;
+    try {
+      String traceId = Flows.send(nifi, flow, 1, stack.listenHttpUri()).get(0);
+      spans = awaitSpans(traceId, spansFor("Log" + suffix));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    // named after the configured prefix ("Listen"), not the default ("ListenHTTP")
+    Span listen = spans.stream().filter(span -> span.name().equals("Listen")).findFirst().orElseThrow();
+    Span logged = byComponent(spans, "Log" + suffix);
+    assertThat(listen.parentSpanId()).isNotEmpty();
+    assertThat(logged.parentSpanId()).isEqualTo(listen.spanId());
+  }
+
+  /**
+   * use-links-processors: SplitText creates its splits from the incoming flow file. Because it is
+   * configured, each split starts a new trace that links back to the original span instead of
+   * becoming its child.
+   */
+  @Test
+  void splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested() {
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "split", suffix);
+    try {
+      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      String generateComponent = "Generate" + suffix;
+      String splitComponent = "Split" + suffix;
+      AtomicReference<List<Span>> linked = new AtomicReference<>();
+      await("linked split spans")
+          .atMost(Duration.ofMinutes(3))
+          .pollInterval(Duration.ofSeconds(3))
+          .until(
+              () -> {
+                String originalTrace = null;
+                for (String id : tempo.search("{ span.nifi.component.name = \"" + generateComponent + "\" }")) {
+                  originalTrace = id;
+                }
+                if (originalTrace == null) {
+                  return false;
+                }
+                List<Span> splitSpans = new java.util.ArrayList<>();
+                for (String id : tempo.search("{ span.nifi.component.name = \"" + splitComponent + "\" }")) {
+                  tempo.spans(id).stream()
+                      .filter(span -> splitComponent.equals(span.attributes().get("nifi.component.name")))
+                      .forEach(splitSpans::add);
+                }
+                String original = originalTrace;
+                List<Span> withLink =
+                    splitSpans.stream()
+                        .filter(span -> span.links().stream().anyMatch(link -> link.traceId().equals(original)))
+                        .toList();
+                if (withLink.size() < 3) {
+                  return false;
+                }
+                linked.set(withLink);
+                return true;
+              });
+
+      // three lines, three splits, each in a trace of its own
+      assertThat(linked.get()).hasSize(3);
+      assertThat(linked.get()).allSatisfy(span -> assertThat(span.parentSpanId()).isEmpty());
+      assertThat(linked.get().stream().map(Span::traceId).distinct()).hasSize(3);
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+  }
+
+  private static String suffix() {
+    return "-" + UUID.randomUUID().toString().substring(0, 8);
+  }
+
+  private static Predicate<List<Span>> spansFor(String... componentNames) {
     return spans ->
         List.of(componentNames).stream()
             .allMatch(
@@ -197,6 +258,24 @@ class NiFiTracingIT {
                   found.set(spans);
                   return true;
                 }
+              }
+              return false;
+            });
+    return found.get();
+  }
+
+  /** Polls Tempo until the given trace satisfies {@code complete}. */
+  private List<Span> awaitSpans(String traceId, Predicate<List<Span>> complete) {
+    AtomicReference<List<Span>> found = new AtomicReference<>();
+    await("trace " + traceId)
+        .atMost(Duration.ofMinutes(3))
+        .pollInterval(Duration.ofSeconds(3))
+        .until(
+            () -> {
+              List<Span> spans = tempo.spans(traceId);
+              if (complete.test(spans)) {
+                found.set(spans);
+                return true;
               }
               return false;
             });

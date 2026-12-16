@@ -152,6 +152,18 @@ tasks.register("stageDockerAssets", Copy) {
   }
 }
 
+// Command line access to the test flows on a running stack: use scripts/nifi-flows.
+// The script runs the tool with plain `java`, so Gradle only has to build it and write its classpath.
+tasks.register("flowsClasspath") {
+  dependsOn("integrationTestClasses")
+  def classpathFile = layout.buildDirectory.file("flows.classpath")
+  inputs.files(sourceSets.integrationTest.runtimeClasspath)
+  outputs.file(classpathFile)
+  doLast {
+    classpathFile.get().asFile.text = sourceSets.integrationTest.runtimeClasspath.asPath
+  }
+}
+
 tasks.register("integrationTest", Test) {
   description = "Runs the Docker Compose based tests against a real Apache NiFi."
   group = "verification"

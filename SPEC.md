@@ -9,26 +9,10 @@ Tracking work and notes for modernizing this fork of otel-nifi-extension.
 
 ## Done
 
-- Removed use of `io.opentelemetry.javaagent.bootstrap.internal.AgentInstrumentationConfig`
-  (no longer exists in the agent) from
-  `src/main/java/io/opentelemetry/javaagent/instrumentation/nifi/v1_22_0/ProcessSessionSingletons.java`.
-  The three lists are now `Collections.emptyList()`.
-
-## TODO
-
-- [ ] **Re-implement configuration lookup** replacing `AgentInstrumentationConfig`.
-  The three lists in `ProcessSessionSingletons` are empty placeholders, so behavior differs from before:
-
-  | Field | Config key | Old default |
-  |---|---|---|
-  | `externalPropagationProcessors` | `otel.instrumentation.nifi.external-propagation-processors` | `["GetWMQ"]` |
-  | `useLinksProcessors` | `otel.instrumentation.nifi.use-links-processors` | `[]` |
-  | `externalPropagationThreadPrefixes` | `otel.instrumentation.nifi.external-propagation-thread-prefixes` | `["ListenHTTP"]` |
-
-  Impact while empty: no processor is treated as external-propagation, no processor uses span
-  links, and no thread prefix is treated as external propagation. The old `GetWMQ` and
-  `ListenHTTP` defaults are not applied.
-  Candidate replacement: the public declarative or `InstrumentationConfig` API in the current agent (to be investigated).
+- Replaced `io.opentelemetry.javaagent.bootstrap.internal.AgentInstrumentationConfig` (gone from the
+  agent) in `ProcessSessionSingletons` with
+  `DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi")` and
+  `getScalarList(...)`. See "Configuration options" below.
 
 ## Goal: prove the library works as is
 
@@ -69,6 +53,9 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `grafanaHasWorkingTempoDatasource` | Grafana's provisioned Tempo datasource reports healthy. |
 | `everyProcessorInAFlowGetsASpanInTheSameTrace` | `GenerateFlowFile -> UpdateAttribute -> LogAttribute` gives 3 spans in one trace, named `<Type>:<name>`, parent chain Generate -> Update -> Log, `nifi.*` attributes, `service.name=nifi`. |
 | `processorTaggedNoOtelGetsNoSpan` | A processor with `NoOTEL` in its name has no span; the others still do. |
+| `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
+| `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
+| `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
 
 ## Temporary change: Java 8 bytecode
 
@@ -79,6 +66,62 @@ minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when m
 ## Status
 
 - [x] Stack comes up and `./gradlew integrationTest` passes (4 tests, ~1.5 min).
-- [ ] The three config options are not tested: the lists are still empty placeholders (see TODO above).
+- [x] The three config options are read from configuration (log line test). Behavior is tested for
+  `external-propagation-thread-prefixes` and `use-links-processors`.
+- [ ] `external-propagation-processors`: the value is read, but its behavior is not tested. It only has an
+  effect when a processor creates a flow file in `onTrigger` while an agent span is already current
+  (e.g. a JMS/Kafka consumer); no simple standard-processor flow does that.
+- [ ] README says the default of `external-propagation-thread-prefixes` is `ListenHTTP,Consume AMPQ`; the code
+  (before and after this change) defaults to `ListenHTTP` only. Not changed, needs a decision.
 - [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
   Kafka processors, error status from `ComponentLog.error`.
+
+## Configuration options
+
+The agent no longer exposes `AgentInstrumentationConfig`. The extension now reads its options with
+`DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi")`
+(`io.opentelemetry.instrumentation.api.incubator.config.internal`, already a `compileOnly` dependency).
+The agent maps the declarative names to the documented flat names, so the README names still work:
+
+| Declarative name (`instrumentation/development: java: nifi:`) | System property / env var | Default |
+|---|---|---|
+| `external_propagation_processors` | `otel.instrumentation.nifi.external-propagation-processors` / `OTEL_INSTRUMENTATION_NIFI_EXTERNAL_PROPAGATION_PROCESSORS` | `GetWMQ` |
+| `use_links_processors` | `otel.instrumentation.nifi.use-links-processors` | empty |
+| `external_propagation_thread_prefixes` | `otel.instrumentation.nifi.external-propagation-thread-prefixes` | `ListenHTTP` |
+
+- An empty value cannot be configured through system properties or env vars: it falls back to the default.
+  So `external-propagation-processors` cannot be set to "none" that way.
+- The extension logs the values in use (INFO, `NiFi instrumentation config: ...`) when the first flow file is handled.
+- Why not `SystemProperty.getList`: it only sees system properties and env vars, not the agent's
+  `otel.javaagent.configuration-file` or declarative config files.
+
+## Bug found and fixed: links never worked
+
+With `use-links-processors` set, the span for a cloned/created flow file was lost ("No active span for flow file
+found") because `SpanLinkTracker` used `VirtualField<Span, Set<SpanContext>>`. `Span` is an OpenTelemetry API type
+the agent itself uses, so the agent cannot add a field to it: `VirtualField not found` at runtime
+(`ExceptionInInitializerError` / `NoClassDefFoundError`), hidden by `suppress = Throwable.class` in the advice.
+It also affected `ProvenanceReporter.join`. `SpanLinkTracker` now keeps the de-duplication set in a synchronized
+`WeakHashMap<Span, Set<SpanContext>>`. Found by `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`.
+
+## Exploring with the long-running stack: `scripts/nifi-flows`
+
+Flows are defined once in `Flows.java` and used by both the tests and the CLI (`FlowsCli.java`).
+
+```bash
+./gradlew stageDockerAssets && docker compose -f docker/compose.yml up -d
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http
+scripts/nifi-flows send chain -n 5   # run GenerateFlowFile 5 times (on demand, never scheduled)
+scripts/nifi-flows send listen-http  # POST with a new traceparent; prints the trace id
+scripts/nifi-flows list | stop | start | delete <flow|all>
+```
+
+- Defaults match `docker/compose.yml`; override with `NIFI_URL`, `LISTEN_HTTP_URL`, `GRAFANA_URL`.
+- NiFi's `conf/` is a volume, so flows survive `docker compose restart`/`up --force-recreate`. Use `down -v` to reset.
+  The entrypoint replaces its `# BEGIN otel`/`# END otel` block in `bootstrap.conf` on every start.
+- Tempo makes new traces searchable after roughly 10-30 s.
+
+## Environment notes
+
+- The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
+  more than about half full; it recovered each time but runs were slow at times.
