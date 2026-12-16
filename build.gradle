@@ -13,8 +13,8 @@ plugins {
   id "com.gradleup.shadow" version "8.3.6"
   id "com.diffplug.spotless" version "7.0.3"
 
-  id "io.opentelemetry.instrumentation.muzzle-generation" version "2.15.0-alpha"
-  id "io.opentelemetry.instrumentation.muzzle-check" version "2.15.0-alpha"
+  id "io.opentelemetry.instrumentation.muzzle-generation" version "2.34.0-alpha"
+  id "io.opentelemetry.instrumentation.muzzle-check" version "2.34.0-alpha"
 }
 
 group 'io.opentelemetry.javaagent.instrumentation.nifi'
@@ -23,11 +23,11 @@ version '1.4.0'
 ext {
   versions = [
           // this line is managed by .github/scripts/update-sdk-version.sh
-          opentelemetrySdk           : "1.49.0",
+          opentelemetrySdk           : "1.68.0",
 
           // these lines are managed by .github/scripts/update-version.sh
-          opentelemetryJavaagent     : "2.15.0",
-          opentelemetryJavaagentAlpha: "2.15.0-alpha"
+          opentelemetryJavaagent     : "2.34.0",
+          opentelemetryJavaagentAlpha: "2.34.0-alpha"
   ]
 
   deps = [
@@ -37,10 +37,6 @@ ext {
 
 repositories {
   mavenCentral()
-  maven {
-    name = "sonatype"
-    url = uri("https://oss.sonatype.org/content/repositories/snapshots")
-  }
 }
 
 configurations {
@@ -120,10 +116,56 @@ tasks {
   }
 
   compileJava {
+    // TEMPORARY: NiFi 1.22 runs on Java 11 (Java 8 is also supported), so the extension must not
+    // emit newer bytecode. Restore to 25 when moving to NiFi 2.x. See SPEC.md.
     options.release.set(8)
   }
 
   assemble.dependsOn(shadowJar)
+}
+
+sourceSets {
+  // Docker-based tests: NiFi + OpenTelemetry agent + this extension + Alloy/Tempo/Grafana.
+  // Run with `./gradlew integrationTest`. They are not part of `check`/`build` because they need Docker.
+  integrationTest
+}
+
+dependencies {
+  integrationTestImplementation(platform("org.junit:junit-bom:6.1.3"))
+  integrationTestImplementation("org.junit.jupiter:junit-jupiter")
+  integrationTestRuntimeOnly("org.junit.platform:junit-platform-launcher")
+  integrationTestImplementation("org.testcontainers:testcontainers:2.0.5")
+  integrationTestImplementation("org.assertj:assertj-core:3.27.7")
+  integrationTestImplementation("org.awaitility:awaitility:4.4.0")
+  integrationTestImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
+  integrationTestRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
+}
+
+// Collects the agent and the extension under fixed names for docker/compose.yml.
+tasks.register("stageDockerAssets", Copy) {
+  into layout.buildDirectory.dir("docker-assets")
+  from(configurations.otel) {
+    rename { "opentelemetry-javaagent.jar" }
+  }
+  from(tasks.shadowJar) {
+    rename { "otel-nifi-extension.jar" }
+  }
+}
+
+tasks.register("integrationTest", Test) {
+  description = "Runs the Docker Compose based tests against a real Apache NiFi."
+  group = "verification"
+  testClassesDirs = sourceSets.integrationTest.output.classesDirs
+  classpath = sourceSets.integrationTest.runtimeClasspath
+  useJUnitPlatform()
+  dependsOn("stageDockerAssets")
+  systemProperty "nifi.it.composeFile", file("docker/compose.yml").absolutePath
+  systemProperty "nifi.it.logDir", layout.buildDirectory.dir("integration-logs").get().asFile.absolutePath
+  testLogging {
+    events "passed", "failed", "skipped"
+    showStandardStreams = true
+    exceptionFormat = "full"
+  }
 }
 
 muzzle {

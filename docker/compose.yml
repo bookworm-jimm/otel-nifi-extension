@@ -1,0 +1,71 @@
+# Apache NiFi 1.22 instrumented with the OpenTelemetry Java agent and this extension,
+# exporting traces through Grafana Alloy to Tempo, explorable in Grafana.
+#
+#   ./gradlew stageDockerAssets
+#   docker compose -f docker/compose.yml up -d
+#
+# NiFi UI:  http://localhost:8080/nifi   (HTTP only, no authentication)
+# Grafana:  http://localhost:3000        (anonymous admin; Explore > Tempo)
+#
+# Host ports can be overridden with NIFI_PORT, GRAFANA_PORT, TEMPO_PORT and ALLOY_UI_PORT.
+name: otel-nifi
+
+services:
+  nifi:
+    image: apache/nifi:1.22.0
+    # Append the OpenTelemetry java.arg.* lines to bootstrap.conf (as described in README.md),
+    # then hand over to the image's normal start script.
+    entrypoint:
+      - bash
+      - -c
+      - |
+        echo >> conf/bootstrap.conf
+        cat /opt/nifi/otel/bootstrap-otel.conf >> conf/bootstrap.conf
+        exec ../scripts/start.sh
+    environment:
+      NIFI_WEB_HTTP_PORT: "8080"
+    ports:
+      - "${NIFI_PORT:-8080}:8080"
+    volumes:
+      - ./nifi/bootstrap-otel.conf:/opt/nifi/otel/bootstrap-otel.conf:ro
+      - ../build/docker-assets/opentelemetry-javaagent.jar:/opt/nifi/otel/opentelemetry-javaagent.jar:ro
+      - ../build/docker-assets/otel-nifi-extension.jar:/opt/nifi/otel/otel-nifi-extension.jar:ro
+    depends_on:
+      - alloy
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    ports:
+      - "${ALLOY_UI_PORT:-12345}:12345"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+    depends_on:
+      - tempo
+
+  tempo:
+    image: grafana/tempo:2.10.11
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    ports:
+      - "${TEMPO_PORT:-3200}:3200"
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    tmpfs:
+      - /var/tempo:mode=1777
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+    depends_on:
+      - tempo

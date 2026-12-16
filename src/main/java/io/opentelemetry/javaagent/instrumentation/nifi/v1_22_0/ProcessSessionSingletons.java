@@ -9,7 +9,6 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.TextMapSetter;
 import io.opentelemetry.javaagent.bootstrap.Java8BytecodeBridge;
-import io.opentelemetry.javaagent.bootstrap.internal.AgentInstrumentationConfig;
 import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.processor.ProcessSession;
 import org.apache.nifi.processor.Relationship;
@@ -25,20 +24,16 @@ public final class ProcessSessionSingletons {
   private static final Logger logger =
       Logger.getLogger(ProcessSessionSingletons.class.getName());
   static Tracer tracer = GlobalOpenTelemetry.getTracer("nifi");
-  static List<String> externalPropagationProcessors = AgentInstrumentationConfig.get().getList(
-          "otel.instrumentation.nifi.external-propagation-processors",
-          Collections.singletonList("GetWMQ")
-        );
+  // TODO: AgentInstrumentationConfig was removed from the Java agent. These lists are empty
+  // placeholders until config is re-implemented. See SPEC.md.
+  // Previous config key: otel.instrumentation.nifi.external-propagation-processors (default: GetWMQ)
+  static List<String> externalPropagationProcessors = Collections.emptyList();
 
-  static List<String> useLinksProcessors = AgentInstrumentationConfig.get().getList(
-          "otel.instrumentation.nifi.use-links-processors",
-          Collections.emptyList()
-  );
+  // Previous config key: otel.instrumentation.nifi.use-links-processors (default: empty)
+  static List<String> useLinksProcessors = Collections.emptyList();
 
-  static List<String> externalPropagationThreadPrefixes = AgentInstrumentationConfig.get().getList(
-          "otel.instrumentation.nifi.external-propagation-thread-prefixes",
-          Collections.singletonList("ListenHTTP")
-  );
+  // Previous config key: otel.instrumentation.nifi.external-propagation-thread-prefixes (default: ListenHTTP)
+  static List<String> externalPropagationThreadPrefixes = Collections.emptyList();
 
   private ProcessSessionSingletons() {}
 

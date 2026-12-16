@@ -55,6 +55,20 @@ processor's **name** on the canvas
 |----------|-----------------------------------------------------------------|---------------------------|
 | `NoOTEL` | Do not create spans for this processor (per-processor opt-out)  | `UpdateAttribute[NoOTEL]` |
 
+## Local test stack
+
+`docker/compose.yml` starts Apache NiFi 1.22.0 with the agent and this extension, plus Grafana Alloy, Tempo and
+Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
+
+```bash
+./gradlew stageDockerAssets
+docker compose -f docker/compose.yml up -d
+```
+
+NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:3000.
+
+`./gradlew integrationTest` runs the same stack through Testcontainers and checks the spans in Tempo (needs Docker).
+
 ## Embed extensions in the OpenTelemetry Agent
 
 To simplify deployment, you can embed extensions into the OpenTelemetry Java Agent to produce a single jar file. With an integrated extension, you no longer need the `-Dotel.javaagent.extensions` command line option.
