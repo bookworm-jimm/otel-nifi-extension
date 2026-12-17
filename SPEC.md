@@ -205,7 +205,12 @@ Three things, kept basic:
 - Tested locally (not on GitHub): `actionlint` is clean; the `scan` step script was run against the real JAR with the
   pinned Trivy image (0 CRITICAL, 7 HIGH; the report files and summary were produced); the guard fails on `trivy fs`
   output; the `release` script was run with a stub `gh` (right tag -> expected `gh release create` arguments, wrong tag ->
-  error). **The workflows have not run on GitHub yet.**
+  error).
+- **First run on GitHub** (push of `3d8f668`, run 50152154430): `build` and `scan` passed. `actions/checkout`,
+  `setup-java`, `setup-gradle`, `upload-artifact`/`download-artifact` and the Trivy container all work on this SHA-256
+  repository. The artifacts were downloaded with `gh run download` and checked: `extension-jar` is byte-identical to a local
+  `./gradlew build` of the same commit; `trivy-report` lists the 40 Java packages and the same 7 HIGH CVEs (text and JSON agree).
+  Not exercised yet: `release.yml` (see TODO).
 
 First scan result (JAR `otel-nifi-extension-1.4.0-all.jar`): 0 CRITICAL, 7 HIGH, all in the bundled Jackson 2.15.2:
 `jackson-core` (2 CVEs, fixed in 2.18.8/2.21.4 and later) and `jackson-databind` (5 CVEs, fixed in 2.18.8/2.21.4 and
@@ -229,8 +234,9 @@ later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into
   the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
   and Kafka is not part of the test stack.
 
-- [ ] Check which GitHub features and CI systems work with a SHA-256 repository (not verified). The CI workflows
-  have not run on GitHub yet: after the first push, check that `checkout` works and both artifacts appear.
+- [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
+  repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
+  code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
 - [ ] The extension JAR bundles Jackson 2.15.2 (via NiFi 1.22.0 dependencies) with 7 HIGH vulnerabilities (Trivy).
   Decide whether the JAR needs to bundle Jackson at all (NiFi provides its own at run time), or pin a fixed version.
 
