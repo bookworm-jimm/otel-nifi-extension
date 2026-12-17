@@ -85,10 +85,14 @@ Temurin 11.0.19), so Java 25 bytecode cannot load. Java 8 bytecode runs on Java 
 minimum. `javac` 25 prints "source value 8 is obsolete" warnings. On branch `nifi-2-12` this is release 21 instead
 (see the next section); NiFi 2.12.0 runs Java 21, not 25.
 
-## Branch `nifi-2-12`: moving to NiFi 2.12.0 (in progress, stacked on `develop`)
+## Branch `nifi-2-12`: moving to NiFi 2.12.0 (stacked on `develop`)
 
-Changes, to see what breaks (nothing fixed beyond what was needed to compile and start):
+Changes:
 
+- Packages renamed `...instrumentation.nifi.v1_22_0` -> `v2_12_0` (main and test; `git mv`, so history follows). The
+  instrumentation module names (`nifi`, `nifi-kafka`) carry no version and are unchanged.
+- `build.gradle`: one constant, `versions.nifi = "2.12.0"`, used by every NiFi dependency (also the test NAR and the
+  muzzle block). `docker/compose.yml` still names the image by hand: change both together.
 - `build.gradle`: `nifi-api`, `nifi-framework-core-api`, `nifi-repository-models` and the test NAR's `nifi-api` from
   1.22.0 to 2.12.0. `compileJava` and `compileItProcessorJava` use `release 21`: `apache/nifi:2.12.0` runs
   BellSoft JDK 21.0.12 (class version 65).
@@ -101,27 +105,46 @@ Changes, to see what breaks (nothing fixed beyond what was needed to compile and
   image the autoload directory is `./nar_extensions` (log: "Found 0 initial NARs from directory nar_extensions");
   `./extensions` holds the stock NARs. With the 1.x path, NiFi answered 409 "ContinueTraceFromAttributes is not known".
 
-Results:
+Results (all in one run after the last edit: `./gradlew build integrationTest muzzle`):
 
 - [x] `./gradlew build` passes (compile, spotless, 3 unit tests).
-- [x] Integration tests against 2.12.0: 7 of 9 pass: agent attached, extension options read, every processor of a
-  flow gets a span in one trace, ListenHTTP continues the caller's trace, `external-propagation-processors`
-  (ListFile based test) uses the ambient context, `NoOTEL` gets no span, Grafana/Tempo datasource.
-- [ ] **FAILED: `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`** (3 min timeout). Same as the trial.
-  The 2.12.0 `GenerateFlowFile` class names the property `Custom Text`; `generate-ff-custom-text` only appears as
-  the legacy name next to the migration code, so the test's REST call sets a property that is ignored. Seen in the
-  class, not yet confirmed by running the test with the new name. Fix the test input (`Flows.java:105`).
-- [ ] **FAILED: `customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata`**. After the NAR fix, the flow
-  is rejected as invalid: 2.x `FetchS3Object` has no `Access Key`/`Secret Key` properties and requires an
-  `AWS Credentials Provider Service`. The test flow (`Flows.java`, `s3` flow) needs a controller service. Never
-  reached the extension, so nothing is shown about S3 context propagation on 2.12.0.
-- [ ] **`./gradlew muzzle` fails** (task is not part of `build`; the CI never ran it). On this branch every
-  `nifi-api` version fails validation with `Missing class` for `Connectable` and `ProcessGroup` (and `CoreAttributes`
-  in most): muzzle's classpath holds only `nifi-api`, which does not contain `Connectable` or `ProcessGroup` in any
-  version (they are in the framework modules). On unchanged `develop` it also fails, but with `InvocationTargetException` and no
-  message (cause not investigated; maybe the Java 8 bytecode), so the two failures are not the same. The
-  `muzzle { pass { ... } }` block in `build.gradle` needs rethinking (it also covers 0.0.1-incubating to 2.17.0).
-- Packages and names are still `v1_22_0`. Not renamed.
+- [x] **All 9 integration tests pass against NiFi 2.12.0.** This includes the S3 test: the trace context stored in
+  object metadata is continued by `ContinueTraceFromAttributes` on 2.12.0 as on 1.22.0.
+- [x] `./gradlew muzzle` passes for `nifi-framework-core-api` 2.12.0 and 2.13.0 (see the muzzle item below).
+- [x] `scripts/nifi-flows provision s3`, `send s3 -n 2`, `delete s3` work on 2.12.0 (the delete disables the
+  credentials service first; checked by hand: service `ENABLED` before, group gone after).
+
+Test failures found on the first run, and their causes (all were test setup, not the extension):
+
+- [x] `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`: the 2.x property is `Custom Text`, not
+  `generate-ff-custom-text` (REST accepts only current names; 2.x properties have name = display name). Fixed in
+  `Flows.java`; the test passes, which also confirms the trial's guess.
+- [x] `customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata`: three causes, in this order. (1) The test
+  NAR was mounted in `extensions/`; the 2.x autoload directory is `nar_extensions/` (fixed in compose). (2) 2.x
+  `ListS3`/`FetchS3Object` take credentials from an `AWS Credentials Provider Service` controller service, not
+  `Access Key`/`Secret Key` (the test flow now creates an `AWSCredentialsProviderControllerService` with
+  `Access Key ID`/`Secret Access Key`; `NiFiClient` got `createControllerService`, and `deleteGroup` disables
+  the group's services first). (3) `write-s3-user-metadata` is now `Write User Metadata`, and MinIO needs
+  `Use Path Style Access`=true (the endpoint is `http://minio:9000`, not `<bucket>.minio`).
+- [x] `processorInExternalPropagationListUsesTheAmbientContext` failed after fix (1): the `external` flow listed
+  `/opt/nifi/nifi-current/extensions`, which only contained the test NAR on 1.x, so ListFile found nothing and made
+  no span. It now lists `/opt/nifi/otel` with `File Filter` `bootstrap-otel\.conf` (one file that compose always mounts).
+- [x] muzzle: it checked `nifi-api` alone, but the instrumented classes live in other modules (`Connectable`,
+  `ProcessGroup`: `nifi-framework-core-api`; `Triggerable`: `nifi-framework-api`; `StandardProvenanceReporter`,
+  `StandardProcessSession`: `nifi-framework-core`). It now checks `nifi-framework-core-api` from `versions.nifi`
+  upwards (`[2.12.0,)`, which today means 2.12.0 and 2.13.0) with the two other modules as extra dependencies.
+  The old `(,)` range covered 0.x and 1.x, which this code does not support. The check is not part of `build` and not
+  in CI: run `./gradlew muzzle`. New NiFi releases are picked up by the range. (With the old config, unchanged
+  `develop` fails muzzle with `InvocationTargetException` and no message; not investigated.)
+- [ ] **TODO: the Kafka instrumentation does nothing on NiFi 2.x.** `NiFiKafkaInstrumentationModule` and
+  `NiFiConsumerLease/PublisherLeaseInstrumentation` target `org.apache.nifi.processors.kafka.pubsub.ConsumerLease`
+  and `PublisherLease`. NiFi 2.12.0 has no such classes (checked in the image: the Kafka processors are
+  `org.apache.nifi.kafka.processors.ConsumeKafka`/`PublishKafka` in `nifi-kafka-nar`, on a separate Kafka service).
+  So no spans or context propagation for Kafka on 2.12.0. The module is excluded from muzzle in `build.gradle`
+  (`excludeInstrumentationModule`) because it cannot pass; remove the exclusion when it is ported. Needs a new
+  design, not a rename. The existing `PublisherLeaseSingletons` scope leak (TODO above) belongs to the same code.
+- [x] Source change needed to compile: none. Dependency change needed: `nifi-framework-api` (see above).
+- [ ] Not tried on 2.12.0: any processor type outside the simple test flows (as on 1.22.0).
 
 ## Status
 
@@ -311,6 +334,8 @@ required reviewer, and the release job using it.
 
 ## TODO
 
+- [ ] Kafka instrumentation does nothing on NiFi 2.x (its target classes no longer exist). Details and the muzzle
+  exclusion: section "Branch `nifi-2-12`". Only relevant once `develop` moves to 2.x.
 - [ ] `PublisherLeaseSingletons.setContext` (Kafka publisher lease, `PublishAdvice`) calls `extractedContext.makeCurrent()`
   and drops the returned `Scope`, so the context stays current on the NiFi thread after the publish. Same kind of bug as
   the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
@@ -325,7 +350,7 @@ required reviewer, and the release job using it.
 - [ ] The extension JAR bundles Jackson 2.15.2 (via NiFi 1.22.0 dependencies) with 7 HIGH vulnerabilities (Trivy).
   Decide whether the JAR needs to bundle Jackson at all (NiFi provides its own at run time), or pin a fixed version.
 
-## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
+## Trial run against NiFi 2.12.0 (history: not adopted on `develop`; adopted on branch `nifi-2-12`)
 
 Only `docker/compose.yml` was changed for the trial (image `apache/nifi:2.12.0`, Java 21.0.12, agent 2.34.0,
 extension built as is). Result: the agent and the extension load with no errors, and 6 of 7 integration tests pass.

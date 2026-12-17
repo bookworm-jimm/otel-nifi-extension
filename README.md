@@ -62,7 +62,7 @@ processor's **name** on the canvas
 
 ## Local test stack
 
-`docker/compose.yml` starts Apache NiFi 1.22.0 with the agent and this extension, an S3-compatible object store, plus
+`docker/compose.yml` starts Apache NiFi 2.12.0 (served over plain HTTP, see the compose file) with the agent and this extension, an S3-compatible object store, plus
 Grafana Alloy, Tempo and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
 
 ```bash

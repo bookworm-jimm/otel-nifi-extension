@@ -1,4 +1,4 @@
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import io.opentelemetry.instrumentation.api.util.VirtualField;
 import org.apache.nifi.connectable.Connectable;

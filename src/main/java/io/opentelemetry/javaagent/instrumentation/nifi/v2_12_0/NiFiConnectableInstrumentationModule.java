@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import com.google.auto.service.AutoService;
 import io.opentelemetry.javaagent.extension.instrumentation.InstrumentationModule;
@@ -16,27 +16,25 @@ import java.util.List;
 import static io.opentelemetry.javaagent.extension.matcher.AgentElementMatchers.hasClassesNamed;
 
 @AutoService(InstrumentationModule.class)
-public final class NiFiKafkaInstrumentationModule extends InstrumentationModule {
-  public NiFiKafkaInstrumentationModule() {
-    super("nifi-kafka");
+public final class NiFiConnectableInstrumentationModule extends InstrumentationModule {
+  public NiFiConnectableInstrumentationModule() {
+    super("nifi");
   }
 
   @Override
   public int order() {
-    return 3;
+    return 1;
   }
 
   @Override
   public ElementMatcher.Junction<ClassLoader> classLoaderMatcher() {
-    return hasClassesNamed("org.apache.nifi.processors.kafka.pubsub.ConsumerLease")
-        .or(hasClassesNamed("org.apache.nifi.processors.kafka.pubsub.PublisherLease"));
+    return hasClassesNamed("org.apache.nifi.connectable.Connectable");
   }
 
   @Override
   public List<TypeInstrumentation> typeInstrumentations() {
     ArrayList<TypeInstrumentation> result = new ArrayList<>();
-    result.add(new NiFiConsumerLeaseInstrumentation());
-    result.add(new NiFiPublisherLeaseInstrumentation());
+    result.add(new NiFiConnectableInstrumentation());
     return result;
   }
 }
