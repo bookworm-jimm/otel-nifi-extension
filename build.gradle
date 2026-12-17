@@ -135,6 +135,13 @@ sourceSets {
 }
 
 dependencies {
+  // Unit tests (src/test): they run the extension classes outside the agent.
+  testImplementation(platform("org.junit:junit-bom:6.1.3"))
+  testImplementation("org.junit.jupiter:junit-jupiter")
+  testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+  testImplementation("org.assertj:assertj-core:3.27.7")
+  testImplementation("io.opentelemetry.instrumentation:opentelemetry-instrumentation-api")
+
   integrationTestImplementation(platform("org.junit:junit-bom:6.1.3"))
   integrationTestImplementation("org.junit.jupiter:junit-jupiter")
   integrationTestRuntimeOnly("org.junit.platform:junit-platform-launcher")

@@ -63,6 +63,21 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
 
+## Unit tests (`src/test`)
+
+Run with `./gradlew test` (part of `build`). They run extension classes outside the agent, with the OpenTelemetry SDK
+and `VirtualField`'s fallback implementation, so they need no Docker.
+
+| Test | What it checks |
+|---|---|
+| `ProcessSpanTrackerTest.closingASessionWithSeveralFlowFilesLeavesNoContextOnTheThread` | A session with 10 flow file spans (each made current, like ListS3 listing 10 objects): after `close`, `Context.current()` is the root context and all spans have ended. |
+| `ProcessSpanTrackerTest.spansMigratedToAnotherSessionAreClosedInReverseOrderToo` | The same after `migrate` moved the flow files to another session. |
+| `ProcessSpanTrackerTest.closingASessionDoesNotTouchTheSpansOfAnotherSession` | `close` leaves the spans of other sessions alone. |
+
+The first two failed before the fix (the thread kept one of the flow file spans as its current context). The flow file ids
+are fixed, so the `ConcurrentHashMap` order, and with it the failure, is the same on every run. A tracer provider without a
+span processor hands out no-op tracers (spans never record), so the test gives it a do-nothing processor.
+
 ## Temporary change: Java 8 bytecode
 
 `compileJava` uses `options.release.set(8)` (was 25). NiFi 1.22.0 runs on Java 11 (checked in the image:
@@ -105,6 +120,24 @@ the agent itself uses, so the agent cannot add a field to it: `VirtualField not 
 (`ExceptionInInitializerError` / `NoClassDefFoundError`), hidden by `suppress = Throwable.class` in the advice.
 It also affected `ProvenanceReporter.join`. `SpanLinkTracker` now keeps the de-duplication set in a synchronized
 `WeakHashMap<Span, Set<SpanContext>>`. Found by `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`.
+
+## Bug found and fixed: a stale context stayed on the NiFi thread
+
+`ProcessSpanTracker.close()` closed the flow file scopes in `ConcurrentHashMap` order, not in the reverse order they were
+opened. Closing a scope puts back the context that was current before it was opened, so closing them out of order leaves
+the thread with the context of one of the flow file spans. This happens when a session handles 2 or more flow files
+(ListS3 listing 3 objects). Whatever that thread does next inherits that trace: after an `s3` flow run, a ListenHTTP that
+was started later recorded its `Listen` span in a ListS3 trace instead of the trace of the caller's `traceparent`
+header (live repro: POST with trace id `6999...`, `Listen` span in trace `a59e...`). Found because
+`listenHttpContinuesTheCallersTrace` failed in 2 of 3 full `integrationTest` runs (it passed alone).
+
+Fix: `ProcessSpanTracker.set` wraps each scope in an `OrderedScope` with a number from a global counter, and `close`
+closes the scopes in descending order, then ends the spans. The number stays with the scope when `migrate` moves it to
+another session.
+
+Checked: the unit tests above (failed before, pass after); 2 full `integrationTest` runs, 9 of 9 each; the live repro
+(run the `s3` flow, then start ListenHTTP 6 times): all 6 `Listen` spans were in the trace that was sent (before the fix,
+one of 3 was not).
 
 ## Exploring with the long-running stack: `scripts/nifi-flows`
 
@@ -191,17 +224,10 @@ later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into
   (`ProcessSessionSingletons.externalPropagationThreadPrefixes`). Decide which is right, then fix the code or the
   README, and add a test for the default.
 
-- [ ] **Bug in the extension: a stale context stays active on a NiFi thread** (found while running the full suite;
-  not changed, no `src/main` edits). `ProcessSpanTracker.close()` closes the flow file scopes in `ConcurrentHashMap`
-  order, not in the reverse order they were opened. When a processor creates 2 or more flow files in one session
-  (ListS3 listing 3 objects), the scopes close out of order and the thread is left with one of the flow file spans as
-  its current context. Whatever that thread starts next inherits it. Seen: after an `s3` flow run, a ListenHTTP started
-  later records its `Listen` span in the trace of one of the ListS3 spans instead of the trace of the caller's
-  `traceparent` header (live repro: POST with trace id `6999…`, `Listen` span in trace `a59e…` = a ListS3 trace).
-  Effect on the tests: `listenHttpContinuesTheCallersTrace` fails in some full `integrationTest` runs (2 of 3 recent
-  runs) and passes alone; whether it fails depends on the random close order and on which timer thread starts
-  ListenHTTP. Fix idea: keep the scopes in a list and close them in reverse order of creation (and end the spans after).
-  Then check `listenHttpContinuesTheCallersTrace` in the full suite again.
+- [ ] `PublisherLeaseSingletons.setContext` (Kafka publisher lease, `PublishAdvice`) calls `extractedContext.makeCurrent()`
+  and drops the returned `Scope`, so the context stays current on the NiFi thread after the publish. Same kind of bug as
+  the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
+  and Kafka is not part of the test stack.
 
 - [ ] Check which GitHub features and CI systems work with a SHA-256 repository (not verified). The CI workflows
   have not run on GitHub yet: after the first push, check that `checkout` works and both artifacts appear.
