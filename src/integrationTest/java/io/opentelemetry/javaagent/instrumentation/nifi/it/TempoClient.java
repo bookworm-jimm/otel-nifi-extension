@@ -26,6 +26,7 @@ final class TempoClient {
       String spanId,
       String parentSpanId,
       String name,
+      String traceState,
       String serviceName,
       Map<String, String> attributes,
       List<Link> links) {}
@@ -99,6 +100,7 @@ final class TempoClient {
                   hexId(span.path("spanId").asText()),
                   hexId(span.path("parentSpanId").asText()),
                   span.path("name").asText(),
+                  span.path("traceState").asText(),
                   service,
                   attributes,
                   links));

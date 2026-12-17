@@ -24,15 +24,18 @@ import java.util.concurrent.ThreadLocalRandom;
  *   <li>{@code split}: GenerateFlowFile -> SplitText -> LogAttribute (SplitText is configured in
  *       use-links-processors)
  *   <li>{@code listen-http}: ListenHTTP -> LogAttribute (input arrives over HTTP)
- *   <li>{@code s3}: ListS3 -> FetchS3Object -> LogAttribute (reads from the object store of
- *       docker/compose.yml; ListS3 is configured in external-propagation-processors)
+ *   <li>{@code external}: ListFile -> LogAttribute (ListFile is configured in
+ *       external-propagation-processors; it lists the one file in NiFi's extensions directory)
+ *   <li>{@code s3}: ListS3 -> FetchS3Object -> ContinueTraceFromAttributes -> LogAttribute (reads
+ *       from the object store of docker/compose.yml; the objects carry a traceparent and tracestate
+ *       as user metadata, which the test processor continues)
  * </ul>
  *
- * Flows that start with GenerateFlowFile or ListS3 are on demand: that processor is never
+ * Flows that start with GenerateFlowFile, ListFile or ListS3 are on demand: that processor is never
  * scheduled, {@link #send} runs it once per message. Everything after it is running.
  */
 final class Flows {
-  static final List<String> NAMES = List.of("chain", "no-otel", "split", "listen-http", "s3");
+  static final List<String> NAMES = List.of("chain", "no-otel", "split", "listen-http", "external", "s3");
 
   /** Bucket the {@code s3} flow reads. */
   static final String S3_BUCKET = "nifi-test";
@@ -45,8 +48,11 @@ final class Flows {
   private static final String LOG_ATTRIBUTE = "org.apache.nifi.processors.standard.LogAttribute";
   private static final String SPLIT_TEXT = "org.apache.nifi.processors.standard.SplitText";
   private static final String LISTEN_HTTP = "org.apache.nifi.processors.standard.ListenHTTP";
+  private static final String LIST_FILE = "org.apache.nifi.processors.standard.ListFile";
   private static final String LIST_S3 = "org.apache.nifi.processors.aws.s3.ListS3";
   private static final String FETCH_S3 = "org.apache.nifi.processors.aws.s3.FetchS3Object";
+  private static final String CONTINUE_TRACE =
+      "io.opentelemetry.javaagent.instrumentation.nifi.itprocessor.ContinueTraceFromAttributes";
 
   record Flow(String name, String groupName, String groupId, List<Processor> processors) {
     Processor entry() {
@@ -55,6 +61,7 @@ final class Flows {
               p ->
                   p.type().equals(GENERATE)
                       || p.type().equals(LISTEN_HTTP)
+                      || p.type().equals(LIST_FILE)
                       || p.type().equals(LIST_S3))
           .findFirst()
           .orElseThrow();
@@ -121,6 +128,19 @@ final class Flows {
         nifi.connect(groupId, listen, log, "success");
         processors.addAll(List.of(listen, log));
       }
+      case "external" -> {
+        Processor list =
+            nifi.createProcessor(
+                groupId,
+                LIST_FILE,
+                "ListFile" + suffix,
+                Map.of("Input Directory", "/opt/nifi/nifi-current/extensions"),
+                List.of(),
+                "0 sec");
+        Processor log = logAttribute(nifi, groupId, "Log" + suffix);
+        nifi.connect(groupId, list, log, "success");
+        processors.addAll(List.of(list, log));
+      }
       case "s3" -> {
         Map<String, String> s3 =
             Map.of(
@@ -136,10 +156,14 @@ final class Flows {
         Processor fetch =
             nifi.createProcessor(
                 groupId, FETCH_S3, "Fetch" + suffix, s3, List.of("failure"), "0 sec");
+        Processor continueTrace =
+            nifi.createProcessor(
+                groupId, CONTINUE_TRACE, "Continue" + suffix, Map.of(), List.of(), "0 sec");
         Processor log = logAttribute(nifi, groupId, "Log" + suffix);
         nifi.connect(groupId, list, fetch, "success");
-        nifi.connect(groupId, fetch, log, "success");
-        processors.addAll(List.of(list, fetch, log));
+        nifi.connect(groupId, fetch, continueTrace, "success");
+        nifi.connect(groupId, continueTrace, log, "success");
+        processors.addAll(List.of(list, fetch, continueTrace, log));
       }
       default -> throw new IllegalArgumentException("Unknown flow '" + name + "'. Flows: " + NAMES);
     }
@@ -161,7 +185,9 @@ final class Flows {
   /** Starts everything except the generator/lister, which only runs when data is sent. */
   static void start(NiFiClient nifi, Flow flow) {
     for (Processor processor : flow.processors()) {
-      if (!processor.type().equals(GENERATE) && !processor.type().equals(LIST_S3)) {
+      if (!processor.type().equals(GENERATE)
+          && !processor.type().equals(LIST_FILE)
+          && !processor.type().equals(LIST_S3)) {
         nifi.setProcessorState(processor.id(), "RUNNING");
       }
     }
@@ -180,18 +206,7 @@ final class Flows {
       NiFiClient nifi, Flow flow, int count, URI listenHttpUri, ObjectStore objectStore) {
     List<String> traceIds = new ArrayList<>();
     if (flow.name().equals("s3")) {
-      objectStore.createBucket(S3_BUCKET);
-      String batch = HexFormat.of().formatHex(randomBytes(4));
-      for (int i = 0; i < count; i++) {
-        TraceParent traceParent = TraceParent.random();
-        objectStore.put(
-            S3_BUCKET,
-            "object-" + batch + "-" + i + ".txt",
-            "object " + i,
-            Map.of("traceparent", traceParent.header()));
-        traceIds.add(traceParent.traceId());
-      }
-      runOnce(nifi, flow.entry());
+      sendObjects(nifi, flow, count, objectStore).forEach(sent -> traceIds.add(sent.traceId()));
       return traceIds;
     }
     for (int i = 0; i < count; i++) {
@@ -204,6 +219,33 @@ final class Flows {
     return traceIds;
   }
 
+  /** An object stored for the s3 flow, with the trace context the "producer" put in its metadata. */
+  record SentObject(String key, String traceId, String spanId, String traceState) {}
+
+  /**
+   * Stores {@code count} objects with {@code traceparent} and {@code tracestate} user metadata, then
+   * runs ListS3 once to pick them up.
+   */
+  static List<SentObject> sendObjects(
+      NiFiClient nifi, Flow flow, int count, ObjectStore objectStore) {
+    objectStore.createBucket(S3_BUCKET);
+    String batch = HexFormat.of().formatHex(randomBytes(4));
+    List<SentObject> sent = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      TraceParent traceParent = TraceParent.random();
+      String key = "object-" + batch + "-" + i + ".txt";
+      String traceState = "producer=" + traceParent.traceId().substring(0, 8);
+      objectStore.put(
+          S3_BUCKET,
+          key,
+          "object " + i,
+          Map.of("traceparent", traceParent.header(), "tracestate", traceState));
+      sent.add(new SentObject(key, traceParent.traceId(), traceParent.spanId(), traceState));
+    }
+    runOnce(nifi, flow.entry());
+    return sent;
+  }
+
   private static byte[] randomBytes(int length) {
     byte[] bytes = new byte[length];
     ThreadLocalRandom.current().nextBytes(bytes);
@@ -211,11 +253,12 @@ final class Flows {
   }
 
   /** A new W3C trace context. */
-  private record TraceParent(String traceId, String header) {
+  private record TraceParent(String traceId, String spanId, String header) {
     static TraceParent random() {
       HexFormat hex = HexFormat.of();
       String traceId = hex.formatHex(randomBytes(16));
-      return new TraceParent(traceId, "00-" + traceId + "-" + hex.formatHex(randomBytes(8)) + "-01");
+      String spanId = hex.formatHex(randomBytes(8));
+      return new TraceParent(traceId, spanId, "00-" + traceId + "-" + spanId + "-01");
     }
   }
 

@@ -33,6 +33,8 @@ services:
       - ./nifi/bootstrap-otel.conf:/opt/nifi/otel/bootstrap-otel.conf:ro
       - ../build/docker-assets/opentelemetry-javaagent.jar:/opt/nifi/otel/opentelemetry-javaagent.jar:ro
       - ../build/docker-assets/otel-nifi-extension.jar:/opt/nifi/otel/otel-nifi-extension.jar:ro
+      # test processor (ContinueTraceFromAttributes), picked up by NiFi's NAR autoload directory
+      - ../build/docker-assets/otel-it-processors.nar:/opt/nifi/nifi-current/extensions/otel-it-processors.nar:ro
     depends_on:
       - alloy
       - minio

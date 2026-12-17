@@ -125,6 +125,10 @@ tasks {
 }
 
 sourceSets {
+  // A small NiFi processor (built as a NAR) that stands in for the custom processor of the S3 use case: it starts
+  // a span from a trace context stored in flow file attributes. Mounted into NiFi by docker/compose.yml.
+  itProcessor
+
   // Docker-based tests: NiFi + OpenTelemetry agent + this extension + Alloy/Tempo/Grafana.
   // Run with `./gradlew integrationTest`. They are not part of `check`/`build` because they need Docker.
   integrationTest
@@ -143,9 +147,43 @@ dependencies {
   integrationTestRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
 }
 
+dependencies {
+  itProcessorCompileOnly("org.apache.nifi:nifi-api:1.22.0")
+  itProcessorImplementation(platform("io.opentelemetry:opentelemetry-bom:${versions.opentelemetrySdk}"))
+  // Bundled in the NAR: the agent instruments the OpenTelemetry API wherever it is loaded.
+  itProcessorImplementation("io.opentelemetry:opentelemetry-api")
+}
+
+tasks.named("compileItProcessorJava") {
+  // NiFi 1.22 runs on Java 11 (see compileJava above)
+  options.release.set(8)
+}
+
+tasks.register("itProcessorJar", Jar) {
+  archiveFileName = "otel-it-processors.jar"
+  from sourceSets.itProcessor.output
+}
+
+// NiFi archive (NAR) with the itProcessor classes and the OpenTelemetry API.
+tasks.register("itProcessorNar", Jar) {
+  archiveFileName = "otel-it-processors.nar"
+  destinationDirectory = layout.buildDirectory.dir("nar")
+  manifest {
+    attributes(
+        "Nar-Id": "otel-it-processors-nar",
+        "Nar-Group": project.group,
+        "Nar-Version": project.version)
+  }
+  into("NAR-INF/bundled-dependencies") {
+    from(tasks.named("itProcessorJar"))
+    from configurations.itProcessorRuntimeClasspath
+  }
+}
+
 // Collects the agent and the extension under fixed names for docker/compose.yml.
 tasks.register("stageDockerAssets", Copy) {
   into layout.buildDirectory.dir("docker-assets")
+  from(tasks.named("itProcessorNar"))
   from(configurations.otel) {
     rename { "opentelemetry-javaagent.jar" }
   }

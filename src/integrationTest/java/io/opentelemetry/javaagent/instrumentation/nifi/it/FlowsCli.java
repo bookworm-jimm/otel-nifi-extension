@@ -27,10 +27,13 @@ public final class FlowsCli {
         no-otel      like chain, the UpdateAttribute has NoOTEL in its name (no span for it)
         split        GenerateFlowFile -> SplitText -> LogAttribute (SplitText uses span links)
         listen-http  ListenHTTP -> LogAttribute; `send` POSTs with a new traceparent header
-        s3           ListS3 -> FetchS3Object -> LogAttribute; `send` stores N objects (with a traceparent
-                     user metadata entry) in the object store, then lists them once
+        external     ListFile -> LogAttribute (ListFile is in external-propagation-processors: it joins the trace of the
+                     REST call that runs it)
+        s3           ListS3 -> FetchS3Object -> ContinueTraceFromAttributes -> LogAttribute; `send` stores
+                     N objects (with traceparent/tracestate user metadata) in the object store, then lists
+                     them once
 
-      Flows that start with GenerateFlowFile or ListS3 only produce data when you `send`.
+      Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`.
 
       Environment (defaults match docker/compose.yml):
         NIFI_URL=http://localhost:8080  LISTEN_HTTP_URL=http://localhost:8081

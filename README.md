@@ -75,7 +75,7 @@ NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:
 Provision small flows and send test data to them (for exploring spans in Grafana):
 
 ```bash
-scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, s3
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, external, s3
 scripts/nifi-flows send chain -n 5
 scripts/nifi-flows help
 ```

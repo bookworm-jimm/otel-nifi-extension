@@ -57,7 +57,8 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `grafanaHasWorkingTempoDatasource` | Grafana's provisioned Tempo datasource reports healthy. |
 | `everyProcessorInAFlowGetsASpanInTheSameTrace` | `GenerateFlowFile -> UpdateAttribute -> LogAttribute` gives 3 spans in one trace, named `<Type>:<name>`, parent chain Generate -> Update -> Log, `nifi.*` attributes, `service.name=nifi`. |
 | `processorTaggedNoOtelGetsNoSpan` | A processor with `NoOTEL` in its name has no span; the others still do. |
-| `processorInExternalPropagationListUsesTheAmbientContext` | `external-propagation-processors=ListS3`: ListS3 (3 objects), FetchS3Object and LogAttribute spans are all in the trace of the `PUT .../run-status` REST call that ran ListS3, and ListS3 spans descend from it. Control: GenerateFlowFile, started the same way but not in the list, is a root span in a trace without the REST call. |
+| `processorInExternalPropagationListUsesTheAmbientContext` | `external-propagation-processors=ListFile`: the ListFile and Log spans descend from the `PUT .../run-status` REST call that ran ListFile. Control: GenerateFlowFile, started the same way but not in the list, is a root span in a trace without the REST call. |
+| `customProcessorContinuesTheProducersTraceFromS3Metadata` | 3 objects stored with `traceparent`/`tracestate` metadata. ListS3 -> FetchS3Object -> `ContinueTraceFromAttributes`: its span is in the producer's trace (parent = metadata span id, tracestate kept) and links to the FetchS3Object span; the NiFi trace is ListS3 (root) -> Fetch -> Continue. |
 | `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
@@ -70,10 +71,10 @@ minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when m
 
 ## Status
 
-- [x] Stack comes up and `./gradlew integrationTest` passes (8 tests, ~2.5 min).
+- [x] Stack comes up and `./gradlew integrationTest` passes (9 tests, ~2.5 min).
 - [x] The three config options are read from configuration (log line test). Behavior is tested for
   `external-propagation-thread-prefixes` and `use-links-processors`.
-- [x] `external-propagation-processors` is tested with ListS3 (see "external-propagation-processors and S3" below).
+- [x] `external-propagation-processors` is tested (see "external-propagation-processors" below).
 - [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
   Kafka processors, error status from `ComponentLog.error`.
 
@@ -111,7 +112,7 @@ Flows are defined once in `Flows.java` and used by both the tests and the CLI (`
 
 ```bash
 ./gradlew stageDockerAssets && docker compose -f docker/compose.yml up -d
-scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, s3
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, external, s3
 scripts/nifi-flows send s3 -n 3      # store 3 objects (with traceparent user metadata) in the object store, list them once
 scripts/nifi-flows send chain -n 5   # run GenerateFlowFile 5 times (on demand, never scheduled)
 scripts/nifi-flows send listen-http  # POST with a new traceparent; prints the trace id
@@ -179,31 +180,64 @@ Notes: `$$` is Compose's escape for `$`. With these changes `http://localhost:80
 version 2.12.0, `scripts/nifi-flows` works unchanged, and the REST calls used by the tests work. The `start.sh` patch
 depends on the line `"${NIFI_HOME}/bin/nifi.sh" run &` in the image's script; re-check it when the version changes.
 
-## external-propagation-processors and S3
+## external-propagation-processors
 
-Is S3 object metadata a supported way to propagate OpenTelemetry context? No. Neither the OpenTelemetry Java agent
-nor this extension reads or writes trace context in S3 object metadata. The agent's AWS SDK instrumentation creates
-client spans (`S3.ListObjects`, `S3.GetObjectMetadata`, `S3.GetObject`, ...) and injects context into the HTTP request
-headers; the messaging propagation it has for AWS is for SQS/SNS message attributes. Checked on NiFi 1.22.0 with
-objects stored with `x-amz-meta-traceparent`: ListS3 (with "Write User Metadata") exposes it as the flow file attribute
-`s3.user.metadata.traceparent`, but the extension only extracts context from the attribute named `traceparent`
-(`FlowFileAttributesTextMapGetter`), so the trace ID stored in the metadata never appears in Tempo (404).
-A producer can still store a `traceparent` in the metadata, but something has to copy it into the `traceparent`
-attribute before the first span of the flow file starts, and ListS3 creates the flow file and its span in one step.
-Not done; it would need a code change (e.g. a configurable attribute prefix in the getter) and a decision.
+What it does (from `ProcessSessionSingletons.getDefaultContext`): for a processor in the list, the parent of a new flow
+file span is the context that is current when the flow file is created or read; for all others it is the root context.
+A `traceparent` attribute on the flow file still wins. The current context on a processor thread is whatever the agent
+handed to it. Example: when a processor is run through `PUT /nifi-api/processors/{id}/run-status`, the REST call's
+server span is current, and a processor in the list joins that trace.
 
-What `external-propagation-processors` does (from `ProcessSessionSingletons.getDefaultContext`): for a processor in
-the list, the parent of a new flow file span is the context that is current when the flow file is created or read; for
-all others it is the root context. A `traceparent` attribute on the flow file still wins. With S3 the current context is
-the one the agent hands to the processor thread: when ListS3 is run through `PUT /nifi-api/processors/{id}/run-status`,
-the REST call's server span is current, and with `ListS3` in the list its spans (and everything downstream) join that
-trace. This is what the test checks.
+- Test `processorInExternalPropagationListUsesTheAmbientContext`: `bootstrap-otel.conf` lists `ListFile` (flow
+  `external`: ListFile -> LogAttribute, listing the one file in NiFi's `extensions` directory, which only has the test
+  NAR). The listed flow file and its downstream span are in the trace of the REST call. Control: GenerateFlowFile (flow
+  `chain`), started the same way but not listed, is a root span in a trace of its own. Not `GenerateFlowFile` as the
+  listed processor, so that the `chain` traces you explore stay free of the REST call; not `ListS3`, because the S3
+  design below needs ListS3 to start its own traces. The test failed when the option did not list the processor
+  (checked earlier with ListS3 listed and the option set to `TestProcessorA`).
+- Observation (not changed): the span scope of a flow file stays open until the session is committed. For a listed
+  processor that creates several flow files in one run (ListS3 with several objects), span 2 becomes a child of span
+  1, span 3 of span 2, and so on: a chain N deep instead of N siblings. Another reason not to list ListS3.
 
-Observation (not changed): the span scope of a flow file stays open until the session is committed. So with ListS3 in
-the list and several objects listed in one run, flow file span 2 is a child of flow file span 1, span 3 of span 2, and
-the `S3.GetObjectMetadata` client calls in between are children of the previous flow file span. A listing of N objects
-makes a chain N deep instead of N siblings. Probably not what you want for large listings; decide before using
-`ListS3` in the option in production.
+## S3 objects with trace context in their metadata
 
-How it was explored: `scripts/nifi-flows provision s3 && scripts/nifi-flows send s3 -n 3`, then looking at the trace in
-Tempo (`{ span.nifi.processgroup.name = "s3" }`).
+Design: the producer of the objects (not ours) stores W3C `traceparent` and `tracestate` as S3 user metadata
+(`x-amz-meta-traceparent`, `x-amz-meta-tracestate`). In NiFi: ListS3 -> FetchS3Object -> custom processor. ListS3 starts
+a trace of its own, FetchS3Object continues it, and the custom processor starts a span in the producer's trace that links
+to the FetchS3Object span.
+
+Validated with `ContinueTraceFromAttributes` (test NAR built from `src/itProcessor`, mounted into NiFi's NAR autoload
+directory by `docker/compose.yml`; it stands in for the real processor and can serve as a reference). Test
+`customProcessorContinuesTheProducersTraceFromS3Metadata`, flow `s3` (`scripts/nifi-flows provision s3`, `send s3 -n 3`):
+
+- Neither the agent nor this extension reads trace context from S3 object metadata. The agent's AWS SDK instrumentation
+  creates client spans (`S3.ListObjects`, `S3.GetObjectMetadata`, `S3.GetObject`) and injects context into HTTP headers;
+  its messaging propagation for AWS is for SQS/SNS message attributes. The extension only extracts from the flow file
+  attribute named `traceparent`. So a processor has to do it, as in this design.
+- ListS3 needs "Write User Metadata" = true; the metadata then arrives as flow file attributes
+  `s3.user.metadata.traceparent` and `s3.user.metadata.tracestate` (S3 lower-cases metadata keys). Cost: one extra
+  `S3.GetObjectMetadata` (HEAD) request per object.
+- ListS3 (not in `external-propagation-processors`) starts one trace per object, not one trace per listing. Each trace:
+  `ListS3:List` (root) -> `FetchS3Object:Fetch` (+ `S3.GetObject`) -> custom processor's extension span -> `LogAttribute:Log`.
+- The processor's own span ("Process S3 Object", kind CONSUMER) is in the producer's trace: parent = the span id from the
+  metadata, trace state = the metadata's `tracestate`, one link to the FetchS3Object span (trace id of the NiFi trace).
+  The link is taken from the plain `traceparent` attribute, which the extension sets when FetchS3Object transfers the
+  flow file.
+- The flow file continues in the NiFi trace after the custom processor, not in the producer's trace: the extension sets
+  `traceparent` from its own span for the flow file at transfer, so a processor cannot change where the downstream
+  spans go. The NiFi trace has no link to the producer trace; the connection is visible from the link in the producer's
+  trace and from the attribute `nifi.attributes.s3.user.metadata.traceparent` on the NiFi spans.
+
+Findings to know about (not changed):
+
+- FetchS3Object (1.22.0) also copies the object's user metadata to flow file attributes without prefix: `traceparent` and
+  `tracestate` are set to the producer's values (visible in the Fetch span's `nifi.attributes.traceparent`). The extension
+  overwrites `traceparent` at transfer, but it only writes `tracestate` when the span has one, so the producer's `tracestate`
+  stays on the flow file. Effect: the spans after FetchS3Object in the NiFi trace carry the producer's `tracestate`
+  (cosmetic). Read `s3.user.metadata.*` in the processor, not the bare attributes.
+- [INFERENCE, not tested] A flow file whose span is skipped (processor name tagged `NoOTEL`) gets no injected `traceparent`,
+  so with FetchS3Object tagged `NoOTEL` the bare producer `traceparent` would survive and the next processor's span would
+  continue the producer's trace without any custom processor, at the cost of the Fetch span and the link.
+
+How it was explored: `scripts/nifi-flows provision s3 && scripts/nifi-flows send s3 -n 3`, then Tempo
+(`{ span.nifi.processgroup.name = "s3" }`).

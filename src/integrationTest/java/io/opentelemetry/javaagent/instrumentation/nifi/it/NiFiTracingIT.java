@@ -141,7 +141,7 @@ class NiFiTracingIT {
         .anyMatch(
             line ->
                 line.contains(
-                    "external-propagation-processors=[ListS3],"
+                    "external-propagation-processors=[ListFile],"
                         + " use-links-processors=[SplitText],"
                         + " external-propagation-thread-prefixes=[Listen]"));
   }
@@ -224,54 +224,95 @@ class NiFiTracingIT {
   }
 
   /**
-   * external-propagation-processors: a processor in the list (ListS3) takes the context that is
-   * current when it runs as the parent of its flow file spans, where other processors start a new
-   * trace. Here the ambient context is the NiFi REST call that triggers the run
-   * ({@code PUT .../run-status}), which the agent hands to the processor thread. GenerateFlowFile,
-   * triggered the same way but not in the list, is the control.
-   *
-   * <p>S3 object metadata is not part of this: the {@code traceparent} stored as user metadata of
-   * the objects is only visible as the flow file attribute {@code s3.user.metadata.traceparent}.
+   * external-propagation-processors: a processor in the list (ListFile) takes the context that is
+   * current when it runs as the parent of its flow file span, where other processors start a new
+   * trace. Here the ambient context is the NiFi REST call that triggers the run ({@code PUT
+   * .../run-status}), which the agent hands to the processor thread. GenerateFlowFile, triggered the
+   * same way but not in the list, is the control.
    */
   @Test
   void processorInExternalPropagationListUsesTheAmbientContext() {
     String suffix = suffix();
-    Flow s3 = Flows.provision(nifi, "s3", suffix);
+    Flow external = Flows.provision(nifi, "external", suffix);
     Flow chain = Flows.provision(nifi, "chain", suffix);
     List<Span> listed;
     List<Span> generated;
     try {
-      Flows.send(nifi, s3, 3, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, external, 1, stack.listenHttpUri(), stack.objectStore());
       Flows.send(nifi, chain, 1, stack.listenHttpUri(), stack.objectStore());
-      listed =
-          awaitTrace(
-              "List" + suffix,
-              spans ->
-                  spans.stream()
-                          .filter(span -> ("Log" + suffix).equals(span.attributes().get("nifi.component.name")))
-                          .count()
-                      == 3);
+      listed = awaitTrace("ListFile" + suffix, spansFor("ListFile" + suffix, "Log" + suffix));
       generated =
           awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
     } finally {
-      Flows.stop(nifi, s3);
+      Flows.stop(nifi, external);
       Flows.stop(nifi, chain);
     }
 
-    // The listing, the fetches and the logging of all three objects hang below the REST call that ran ListS3.
+    // The listed flow file continues the REST call that ran ListFile.
     Span trigger =
         listed.stream()
             .filter(span -> span.name().startsWith("PUT /nifi-api/processors/"))
             .findFirst()
             .orElseThrow();
-    List<Span> listSpans = componentSpans(listed, "List" + suffix);
-    assertThat(listSpans).hasSize(3);
-    assertThat(listSpans).allSatisfy(span -> assertThat(isDescendant(span, trigger, listed)).isTrue());
-    assertThat(componentSpans(listed, "Fetch" + suffix)).hasSize(3);
+    assertThat(isDescendant(byComponent(listed, "ListFile" + suffix), trigger, listed)).isTrue();
+    assertThat(isDescendant(byComponent(listed, "Log" + suffix), trigger, listed)).isTrue();
 
-    // Control: also started with run-status, but not in the list: a trace of its own, without the REST call.
+    // Control: GenerateFlowFile was started with run-status too, but is not in the list: a trace of its own.
     assertThat(byComponent(generated, "Generate" + suffix).parentSpanId()).isEmpty();
     assertThat(generated).noneMatch(span -> span.name().startsWith("PUT /nifi-api/"));
+  }
+
+  /**
+   * The S3 use case: the producer of the objects stores its {@code traceparent} and {@code
+   * tracestate} as object metadata. ListS3 starts a trace of its own for each object, FetchS3Object
+   * continues it, and the custom processor ({@code ContinueTraceFromAttributes}) starts a span in
+   * the producer's trace that links back to the FetchS3Object span.
+   */
+  @Test
+  void customProcessorContinuesTheProducersTraceFromS3Metadata() {
+    String suffix = suffix();
+    Flow flow = Flows.provision(nifi, "s3", suffix);
+    List<Flows.SentObject> sent;
+    try {
+      sent = Flows.sendObjects(nifi, flow, 3, stack.objectStore());
+      for (Flows.SentObject object : sent) {
+        // the span in the producer's trace
+        List<Span> producerTrace =
+            awaitSpans(
+                object.traceId(),
+                spans -> spans.stream().anyMatch(span -> span.name().equals("Process S3 Object")));
+        Span processed =
+            producerTrace.stream().filter(span -> span.name().equals("Process S3 Object")).findFirst().orElseThrow();
+
+        // parent and tracestate come from the object metadata
+        assertThat(processed.parentSpanId()).isEqualTo(object.spanId());
+        assertThat(processed.traceState()).isEqualTo(object.traceState());
+        assertThat(processed.attributes()).containsEntry("s3.object.key", object.key());
+
+        // ... and it links to the FetchS3Object span of the trace NiFi started for this object
+        assertThat(processed.links()).hasSize(1);
+        TempoClient.Link link = processed.links().get(0);
+        assertThat(link.traceId()).isNotEqualTo(object.traceId());
+        List<Span> nifiTrace =
+            awaitSpans(
+                link.traceId(),
+                spans -> spans.stream().anyMatch(span -> "Log".concat(suffix).equals(span.attributes().get("nifi.component.name"))));
+        Span fetched = nifiTrace.stream().filter(span -> span.spanId().equals(link.spanId())).findFirst().orElseThrow();
+        assertThat(fetched.attributes())
+            .containsEntry("nifi.component.name", "Fetch" + suffix)
+            .containsEntry("nifi.component.type", "FetchS3Object")
+            .containsEntry("nifi.attributes.filename", object.key());
+
+        // the NiFi trace is a trace of its own: ListS3 -> FetchS3Object -> Continue -> Log
+        Span listed = byComponent(nifiTrace, "List" + suffix);
+        assertThat(listed.parentSpanId()).isEmpty();
+        assertThat(fetched.parentSpanId()).isEqualTo(listed.spanId());
+        assertThat(byComponent(nifiTrace, "Continue" + suffix).parentSpanId()).isEqualTo(fetched.spanId());
+        assertThat(nifiTrace).noneMatch(span -> span.traceId().equals(object.traceId()));
+      }
+    } finally {
+      Flows.stop(nifi, flow);
+    }
   }
 
   private static List<Span> componentSpans(List<Span> spans, String componentName) {
