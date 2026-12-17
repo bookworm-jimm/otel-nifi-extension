@@ -131,3 +131,46 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
   `AgentInstrumentationConfig` replacement, defaults to `ListenHTTP` only
   (`ProcessSessionSingletons.externalPropagationThreadPrefixes`). Decide which is right, then fix the code or the
   README, and add a test for the default.
+
+## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
+
+Only `docker/compose.yml` was changed for the trial (image `apache/nifi:2.12.0`, Java 21.0.12, agent 2.34.0,
+extension built as is). Result: the agent and the extension load with no errors, and 6 of 7 integration tests pass.
+
+- [ ] **FAILED: `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`** (timeout after 3 minutes). SplitText
+  produced one split (`fragment.count=1`) instead of three, and only one `LogAttribute` ran, so there were not three
+  linked spans to find. Probable cause [INFERENCE, not checked]: the test flow (`Flows.java`, `split` flow) sets
+  `GenerateFlowFile` with the property `generate-ff-custom-text`; NiFi 2.x probably renamed it (to `Custom Text`), so
+  the property was ignored and the three input lines were never generated. A test-input problem, not an extension
+  bug, until shown otherwise. Until fixed, `use-links-processors` is not shown to work on 2.12.0.
+- [ ] **`external-propagation-processors` is untested** (on 1.22.0 and on 2.12.0). Only the value being read is
+  checked. See "What is not proven" above.
+- [ ] Not tried on 2.12.0: any processor type outside the simple test flows.
+- [ ] To adopt 2.12.0 later: also restore `compileJava` to Java 25/release 25 (see "Temporary change: Java 8
+  bytecode"; 2.12.0 runs Java 21), and fix the split test input above.
+
+### Changes needed to run NiFi 2.12.0 over plain HTTP (recorded; reverted)
+
+The 2.x image starts HTTPS only (port 8443, generated single-user login). `NIFI_WEB_HTTP_PORT` is ignored, and nothing
+answered on 8080. `start.sh` re-applies the HTTPS settings, so they must be changed after its `prop_replace` calls and
+before NiFi launches. Setting the HTTPS port to blank alone is not enough: NiFi still tried to load
+`./conf/keystore.p12` (which is only generated on an HTTPS start) and failed with "Failed to load Key Store". So the
+keystore and truststore properties are blanked too.
+
+Change in `docker/compose.yml`, service `nifi`:
+
+```diff
+-    image: apache/nifi:1.22.0
++    image: apache/nifi:2.12.0
+ ...
+         { echo; echo '# BEGIN otel'; cat /opt/nifi/otel/bootstrap-otel.conf; echo '# END otel'; } >> conf/bootstrap.conf
+-        exec ../scripts/start.sh
++        # Run a copy of the image's start script that, right before NiFi launches, switches to plain HTTP on 8080
++        # without authentication (NiFi 1.x style).
++        sed 's|^"$${NIFI_HOME}/bin/nifi.sh" run &|prop_replace nifi.web.https.port ""; prop_replace nifi.web.https.host ""; prop_replace nifi.web.http.port 8080; prop_replace nifi.web.http.host 0.0.0.0; prop_replace nifi.remote.input.secure false; prop_replace nifi.security.user.authorizer ""; prop_replace nifi.security.user.login.identity.provider ""; for k in keystore keystoreType keystorePasswd keyPasswd truststore truststoreType truststorePasswd; do prop_replace nifi.security.$$k ""; done\n&|' ../scripts/start.sh > /tmp/start-http.sh
++        exec sh /tmp/start-http.sh
+```
+
+Notes: `$$` is Compose's escape for `$`. With these changes `http://localhost:8080/nifi-api/flow/about` answers with
+version 2.12.0, `scripts/nifi-flows` works unchanged, and the REST calls used by the tests work. The `start.sh` patch
+depends on the line `"${NIFI_HOME}/bin/nifi.sh" run &` in the image's script; re-check it when the version changes.
