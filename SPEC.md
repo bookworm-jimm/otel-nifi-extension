@@ -109,6 +109,10 @@ The agent maps the declarative names to the documented flat names, so the README
 - An empty value cannot be configured through system properties or env vars: it falls back to the default.
   So `external-propagation-processors` cannot be set to "none" that way.
 - The extension logs the values in use (INFO, `NiFi instrumentation config: ...`) when the first flow file is handled.
+- `README.md` listed the default of `external-propagation-thread-prefixes` as `ListenHTTP,Consume AMPQ` (probably a typo
+  for AMQP). The code has always defaulted to `ListenHTTP` only, so the README was changed to match the code. All three
+  defaults in the README table now equal the code's. No test covers the defaults: `extensionOptionsAreReadFromConfiguration`
+  only checks the non-default values set in `docker/nifi/bootstrap-otel.conf`.
 - Why not `SystemProperty.getList`: it only sees system properties and env vars, not the agent's
   `otel.javaagent.configuration-file` or declarative config files.
 
@@ -222,12 +226,6 @@ later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into
   more than about half full; it recovered each time but runs were slow at times.
 
 ## TODO
-
-- [ ] Resolve the README/code mismatch for `external-propagation-thread-prefixes`. `README.md` says the default is
-  `ListenHTTP,Consume AMPQ` (note the `AMPQ` typo, probably meant `AMQP`). The code, before and after the
-  `AgentInstrumentationConfig` replacement, defaults to `ListenHTTP` only
-  (`ProcessSessionSingletons.externalPropagationThreadPrefixes`). Decide which is right, then fix the code or the
-  README, and add a test for the default.
 
 - [ ] `PublisherLeaseSingletons.setContext` (Kafka publisher lease, `PublishAdvice`) calls `extractedContext.makeCurrent()`
   and drops the returned `Scope`, so the context stays current on the NiFi thread after the publish. Same kind of bug as
