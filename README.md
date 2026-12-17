@@ -45,7 +45,12 @@ java.arg.27=-Dotel.javaagent.debug=true
 |------------------------------------------------------------------|------|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `otel.instrumentation.nifi.external-propagation-processors`      | List | `GetWMQ`                  | A list of processors for which the external active context is used when a flow file is created / read without context                                                                                                                                          |
 | `otel.instrumentation.nifi.use-links-processors`                 | List | []                        | A list of processors for which when a FlowFile is created/cloned from another flow file, the child span will be set as a link and not a direct child. Useful for split use cases                                                                               |
-| `otel.instrumentation.nifi.external-propagation-thread-prefixes` | List | `ListenHTTP,Consume AMPQ` | A list of thread names for which the external active context is used when a flow file is created / read without context. Useful for input processors that get messages on a different thread for which the `external-propagation-processors` flag doesn't work |
+| `otel.instrumentation.nifi.external-propagation-thread-prefixes` | List | `ListenHTTP`              | A list of thread names for which the external active context is used when a flow file is created / read without context. Useful for input processors that get messages on a different thread for which the `external-propagation-processors` flag doesn't work |
+
+The options can also be set as environment variables (`OTEL_INSTRUMENTATION_NIFI_USE_LINKS_PROCESSORS`, ...), in the
+agent's configuration file, or in declarative configuration under `instrumentation/development: java: nifi:`
+(`external_propagation_processors`, `use_links_processors`, `external_propagation_thread_prefixes`). An empty list
+cannot be set through system properties or environment variables; it falls back to the default.
 
 ## Tags Options
 You can stop tracing a single processor at runtime by adding the `NoOTEL` tag **anywhere** in that
@@ -54,6 +59,28 @@ processor's **name** on the canvas
 | Tag      | Effect                                                          | Example name              |
 |----------|-----------------------------------------------------------------|---------------------------|
 | `NoOTEL` | Do not create spans for this processor (per-processor opt-out)  | `UpdateAttribute[NoOTEL]` |
+
+## Local test stack
+
+`docker/compose.yml` starts Apache NiFi 1.22.0 with the agent and this extension, an S3-compatible object store, plus
+Grafana Alloy, Tempo and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
+
+```bash
+./gradlew stageDockerAssets
+docker compose -f docker/compose.yml up -d
+```
+
+NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:3000.
+
+Provision small flows and send test data to them (for exploring spans in Grafana):
+
+```bash
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, external, s3
+scripts/nifi-flows send chain -n 5
+scripts/nifi-flows help
+```
+
+`./gradlew integrationTest` runs the same stack through Testcontainers and checks the spans in Tempo (needs Docker).
 
 ## Embed extensions in the OpenTelemetry Agent
 

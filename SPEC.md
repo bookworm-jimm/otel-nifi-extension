@@ -1,0 +1,402 @@
+# SPEC
+
+Tracking work and notes for modernizing this fork of otel-nifi-extension.
+
+## Fixed constraints (do not change)
+
+- Java 25, Gradle 9.9.4.
+- OpenTelemetry Java Agent and SDK dependencies are at the latest versions.
+
+## Done
+
+- Replaced `io.opentelemetry.javaagent.bootstrap.internal.AgentInstrumentationConfig` (gone from the
+  agent) in `ProcessSessionSingletons` with
+  `DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi")` and
+  `getScalarList(...)`. See "Configuration options" below.
+
+## Goal: prove the library works as is
+
+Before upgrading to Apache NiFi 2.12.0 (later, not now), show that the extension, as documented in
+`README.md`, creates OpenTelemetry spans for NiFi processors on the NiFi version it targets
+(1.22.0). No large changes to the library until this is proven.
+
+## Test stack (`docker/`)
+
+`docker/compose.yml` runs five services. Versions are pinned (no `latest`):
+
+| Service | Image | Role |
+|---|---|---|
+| `nifi` | `apache/nifi:1.22.0` (Java 11) | Runs with the agent and this extension. HTTP on 8080, no authentication. |
+| `minio` | `pgsty/silo:RELEASE.2026-09-16T00-00-00Z` | S3-compatible object store for ListS3/FetchS3Object. Credentials `test-access-key`/`test-secret-key`, data in tmpfs. NiFi reaches it at `http://minio:9000`; host port 9000 (`S3_PORT`). |
+| `alloy` | `grafana/alloy:v1.23.0` | OTLP receiver (4317 gRPC, 4318 HTTP), forwards traces to Tempo. `docker/alloy/config.alloy` |
+| `tempo` | `grafana/tempo:2.10.11` | Trace storage, single binary, data in tmpfs. `docker/tempo/tempo.yaml` |
+| `grafana` | `grafana/grafana:13.4.0` | Explore traces. Anonymous admin, Tempo datasource provisioned. |
+
+- `minio/minio` (Docker Hub, removed Sept 2026) and `quay.io/minio/minio` (anonymous pulls refused since 24 Sept 2026)
+  can no longer be pulled, so the `minio` service uses `pgsty/silo`, a community fork of MinIO with the same S3 API and
+  per-version tags. Alternative: `cgr.dev/chainguard/minio` (only `latest`; pin by digest; runs as user 65532).
+- Tempo 3.x was not used: it is a re-architecture, and 2.10.x has the simple single-binary mode.
+- NiFi gets the agent settings by appending `docker/nifi/bootstrap-otel.conf` (`java.arg.20+`) to
+  `conf/bootstrap.conf` at container start, as in the README. Additions to the README settings:
+  `otel.metrics.exporter=none` and `otel.logs.exporter=none` (Alloy only has a traces pipeline).
+  The endpoint is `http://alloy:4318`, not the README's `http://grafana:4318`.
+- The agent and extension jars are staged by `./gradlew stageDockerAssets` into
+  `build/docker-assets/` (`opentelemetry-javaagent.jar`, `otel-nifi-extension.jar`).
+- Manual use: `./gradlew stageDockerAssets && docker compose -f docker/compose.yml up -d`.
+  NiFi at http://localhost:8080/nifi, Grafana at http://localhost:3000 (Explore > Tempo).
+
+## Tests (`src/integrationTest/java/.../nifi/it`)
+
+Run with `./gradlew integrationTest` (needs Docker; not part of `build`/`check`). Testcontainers
+`ComposeContainer` starts `docker/compose.yml` on free host ports. Tests build flows through the NiFi
+REST API and read spans back from Tempo. Container logs are written to `build/integration-logs/`.
+
+| Test | Checks |
+|---|---|
+| `javaAgentIsAttachedToNiFi` | NiFi log has the agent version line. |
+| `grafanaHasWorkingTempoDatasource` | Grafana's provisioned Tempo datasource reports healthy. |
+| `everyProcessorInAFlowGetsASpanInTheSameTrace` | `GenerateFlowFile -> UpdateAttribute -> LogAttribute` gives 3 spans in one trace, named `<Type>:<name>`, parent chain Generate -> Update -> Log, `nifi.*` attributes, `service.name=nifi`. |
+| `processorTaggedNoOtelGetsNoSpan` | A processor with `NoOTEL` in its name has no span; the others still do. |
+| `processorInExternalPropagationListUsesTheAmbientContext` | `external-propagation-processors=ListFile`: the ListFile and Log spans descend from the `PUT .../run-status` REST call that ran ListFile. Control: GenerateFlowFile, started the same way but not in the list, is a root span in a trace without the REST call. |
+| `customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata` | 3 objects stored with `traceparent`/`tracestate` metadata. ListS3 -> `ContinueTraceFromAttributes` (named with `NoOTEL`) -> FetchS3Object -> LogAttribute: the processor's span is in the producer's trace (parent = metadata span id, tracestate kept) and links to the ListS3 span; FetchS3Object and LogAttribute are spans of the producer's trace; the NiFi trace holds only ListS3. |
+| `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
+| `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
+| `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
+
+## Unit tests (`src/test`)
+
+Run with `./gradlew test` (part of `build`). They run extension classes outside the agent, with the OpenTelemetry SDK
+and `VirtualField`'s fallback implementation, so they need no Docker.
+
+| Test | What it checks |
+|---|---|
+| `ProcessSpanTrackerTest.closingASessionWithSeveralFlowFilesLeavesNoContextOnTheThread` | A session with 10 flow file spans (each made current, like ListS3 listing 10 objects): after `close`, `Context.current()` is the root context and all spans have ended. |
+| `ProcessSpanTrackerTest.spansMigratedToAnotherSessionAreClosedInReverseOrderToo` | The same after `migrate` moved the flow files to another session. |
+| `ProcessSpanTrackerTest.closingASessionDoesNotTouchTheSpansOfAnotherSession` | `close` leaves the spans of other sessions alone. |
+
+The first two failed before the fix (the thread kept one of the flow file spans as its current context). The flow file ids
+are fixed, so the `ConcurrentHashMap` order, and with it the failure, is the same on every run. A tracer provider without a
+span processor hands out no-op tracers (spans never record), so the test gives it a do-nothing processor.
+
+## Temporary change: Java 8 bytecode
+
+`compileJava` uses `options.release.set(8)` (was 25). NiFi 1.22.0 runs on Java 11 (checked in the image:
+Temurin 11.0.19), so Java 25 bytecode cannot load. Java 8 bytecode runs on Java 11 and matches NiFi 1.x's
+minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when moving to NiFi 2.12.0 (Java 21+).
+
+## Status
+
+- [x] Stack comes up and `./gradlew integrationTest` passes (9 tests, ~2.5 min).
+- [x] The three config options are read from configuration (log line test). Behavior is tested for
+  `external-propagation-thread-prefixes` and `use-links-processors`.
+- [x] `external-propagation-processors` is tested (see "external-propagation-processors" below).
+- [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
+  Kafka processors, error status from `ComponentLog.error`.
+
+## Configuration options
+
+The agent no longer exposes `AgentInstrumentationConfig`. The extension now reads its options with
+`DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi")`
+(`io.opentelemetry.instrumentation.api.incubator.config.internal`, already a `compileOnly` dependency).
+The agent maps the declarative names to the documented flat names, so the README names still work:
+
+| Declarative name (`instrumentation/development: java: nifi:`) | System property / env var | Default |
+|---|---|---|
+| `external_propagation_processors` | `otel.instrumentation.nifi.external-propagation-processors` / `OTEL_INSTRUMENTATION_NIFI_EXTERNAL_PROPAGATION_PROCESSORS` | `GetWMQ` |
+| `use_links_processors` | `otel.instrumentation.nifi.use-links-processors` | empty |
+| `external_propagation_thread_prefixes` | `otel.instrumentation.nifi.external-propagation-thread-prefixes` | `ListenHTTP` |
+
+- An empty value cannot be configured through system properties or env vars: it falls back to the default.
+  So `external-propagation-processors` cannot be set to "none" that way.
+- The extension logs the values in use (INFO, `NiFi instrumentation config: ...`) when the first flow file is handled.
+- `README.md` listed the default of `external-propagation-thread-prefixes` as `ListenHTTP,Consume AMPQ` (probably a typo
+  for AMQP). The code has always defaulted to `ListenHTTP` only, so the README was changed to match the code. All three
+  defaults in the README table now equal the code's. No test covers the defaults: `extensionOptionsAreReadFromConfiguration`
+  only checks the non-default values set in `docker/nifi/bootstrap-otel.conf`.
+- Why not `SystemProperty.getList`: it only sees system properties and env vars, not the agent's
+  `otel.javaagent.configuration-file` or declarative config files.
+
+## Bug found and fixed: links never worked
+
+With `use-links-processors` set, the span for a cloned/created flow file was lost ("No active span for flow file
+found") because `SpanLinkTracker` used `VirtualField<Span, Set<SpanContext>>`. `Span` is an OpenTelemetry API type
+the agent itself uses, so the agent cannot add a field to it: `VirtualField not found` at runtime
+(`ExceptionInInitializerError` / `NoClassDefFoundError`), hidden by `suppress = Throwable.class` in the advice.
+It also affected `ProvenanceReporter.join`. `SpanLinkTracker` now keeps the de-duplication set in a synchronized
+`WeakHashMap<Span, Set<SpanContext>>`. Found by `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`.
+
+## Bug found and fixed: a stale context stayed on the NiFi thread
+
+`ProcessSpanTracker.close()` closed the flow file scopes in `ConcurrentHashMap` order, not in the reverse order they were
+opened. Closing a scope puts back the context that was current before it was opened, so closing them out of order leaves
+the thread with the context of one of the flow file spans. This happens when a session handles 2 or more flow files
+(ListS3 listing 3 objects). Whatever that thread does next inherits that trace: after an `s3` flow run, a ListenHTTP that
+was started later recorded its `Listen` span in a ListS3 trace instead of the trace of the caller's `traceparent`
+header (live repro: POST with trace id `6999...`, `Listen` span in trace `a59e...`). Found because
+`listenHttpContinuesTheCallersTrace` failed in 2 of 3 full `integrationTest` runs (it passed alone).
+
+Fix: `ProcessSpanTracker.set` wraps each scope in an `OrderedScope` with a number from a global counter, and `close`
+closes the scopes in descending order, then ends the spans. The number stays with the scope when `migrate` moves it to
+another session.
+
+Checked: the unit tests above (failed before, pass after); 2 full `integrationTest` runs, 9 of 9 each; the live repro
+(run the `s3` flow, then start ListenHTTP 6 times): all 6 `Listen` spans were in the trace that was sent (before the fix,
+one of 3 was not).
+
+## Exploring with the long-running stack: `scripts/nifi-flows`
+
+Flows are defined once in `Flows.java` and used by both the tests and the CLI (`FlowsCli.java`).
+
+```bash
+./gradlew stageDockerAssets && docker compose -f docker/compose.yml up -d
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, external, s3
+scripts/nifi-flows send s3 -n 3      # store 3 objects (with traceparent user metadata) in the object store, list them once
+scripts/nifi-flows send chain -n 5   # run GenerateFlowFile 5 times (on demand, never scheduled)
+scripts/nifi-flows send listen-http  # POST with a new traceparent; prints the trace id
+scripts/nifi-flows list | stop | start | delete <flow|all>
+```
+
+- Defaults match `docker/compose.yml`; override with `NIFI_URL`, `LISTEN_HTTP_URL`, `S3_URL`, `GRAFANA_URL`.
+- NiFi's `conf/` is a volume, so flows survive `docker compose restart`/`up --force-recreate`. Use `down -v` to reset.
+  The entrypoint replaces its `# BEGIN otel`/`# END otel` block in `bootstrap.conf` on every start.
+- Tempo makes new traces searchable after roughly 10-30 s.
+
+## Repository
+
+- The repo uses the SHA-256 object format (`git rev-parse --show-object-format` prints `sha256`). The history was converted
+  from SHA-1 with `git fast-export | git fast-import`, because `origin`
+  (`git@github.com:bookworm-jimm/otel-nifi-extension.git`) was created as a SHA-256 repository and git cannot push SHA-1
+  history into one. All commit ids changed (`develop` `dbace8a` -> `0e763d7`, `main` `8310105` -> `befbe04`). File
+  contents, authors, dates and subjects are identical. The 9 signed upstream commits lost their signatures.
+- Remotes: `origin` (bookworm-jimm, SHA-256, the one to use) and `old-origin` (danielshiplett, SHA-1, history before the
+  conversion).
+- **This is a hard fork; upstream is not tracked any more.** The upstream project is
+  `git@github.com:galbash/otel-nifi-extension.git` (last upstream commit taken over: `8310105` "Add NoOTEL tag (#11)",
+  now `befbe04` here). It appears to be no longer developed, and nothing will be contributed back. The `source` remote and
+  its remote-tracking branches were removed (it is SHA-1 and could not be fetched into this SHA-256 repo anyway).
+- Backups of the SHA-1 repository, outside the workspace in `~/workspace`: `otel-nifi-extension.sha1-backup.git` (mirror
+  clone) and `otel-nifi-extension.sha1-dotgit` (the original `.git` directory). Delete them when no longer needed.
+
+## CI (GitHub Actions, `.github/workflows`)
+
+Three things, kept basic:
+
+| Workflow | Starts on | Does |
+|---|---|---|
+| `build.yml` | called by the other two | Job `build`: JDK 25 (Temurin), `./gradlew build`, uploads `build/libs/otel-nifi-extension-*-all.jar` as artifact `extension-jar`. Job `scan`: Trivy on that JAR, uploads artifact `trivy-report` (`trivy-report.txt`, `trivy-report.json`) and writes the table to the job summary. |
+| `ci.yml` | push to `main` or `develop`, pull requests, manual | calls `build.yml` |
+| `release.yml` | **manual only** ("Run workflow", never automatically) | calls `build.yml`, then `gh release create` with the JAR, `trivy-report.txt` and `trivy-report.json`. Inputs: `tag` (must be `v` + the version in `build.gradle`, checked against the JAR name) and `draft` (default true). The tag is created on the commit the workflow runs on. |
+
+- **No release has been made.** Nothing runs `release.yml` except a person starting it.
+- **Trivy findings are reported, never fail the build** (`--exit-code 0`). To gate on them later: change it to
+  `--exit-code 1` in `build.yml` (decide what to do with unfixable findings first).
+- **Use `trivy rootfs`, not `trivy fs`.** Checked with Trivy v0.77.0 on the real JAR: `trivy fs` (file or directory)
+  skips JARs, prints `Supported files for scanner(s) not found` and a clean-looking empty report. `trivy rootfs` finds the 40
+  bundled Java packages. The scan step fails if the JSON has no `lang-pkgs` result, so an empty scan cannot pass as clean.
+- **Pinned to full commit SHAs** (version in a comment): `actions/checkout` v7.0.1, `actions/setup-java` v6.3.0,
+  `gradle/actions/setup-gradle` v6.5.0, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2. Trivy runs
+  from `ghcr.io/aquasecurity/trivy:0.77.0` pinned by digest. The Trivy GitHub Action is not used: its tags were hijacked in
+  March 2026 ([GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)).
+  Pins do not update themselves; check them now and then (Dependabot can update the action pins).
+- **SHA-256 repository:** `actions/checkout` needs >= 6.0.3 (fix for SHA-256 repositories, PR #2439); v7.0.1 includes it.
+  GitHub reports this repo's `hash-algorithm` as `sha256`. GitHub's SHA-256 support is a preview (announced 2026-12-03).
+- `setup-gradle` uses `cache-provider: basic` (plain `actions/cache`, free for every repository); its default "enhanced"
+  caching is free for public repositories only. It also validates the Gradle wrapper JAR.
+- **Free plan (checked in GitHub's billing docs):** public repo: standard runners are free. If the repo were private: the
+  plan includes $12/month of compute (about 2,000 Linux minutes), 500 MB artifact storage (shared with Packages) and
+  10 GB cache per repository. Releases are free. Not used here because they need a paid plan for private repos: code
+  scanning (SARIF upload) and artifact attestations.
+- Tested locally (not on GitHub): `actionlint` is clean; the `scan` step script was run against the real JAR with the
+  pinned Trivy image (0 CRITICAL, 7 HIGH; the report files and summary were produced); the guard fails on `trivy fs`
+  output; the `release` script was run with a stub `gh` (right tag -> expected `gh release create` arguments, wrong tag ->
+  error).
+- **First run on GitHub** (push of `3d8f668`, run 50152154430): `build` and `scan` passed. `actions/checkout`,
+  `setup-java`, `setup-gradle`, `upload-artifact`/`download-artifact` and the Trivy container all work on this SHA-256
+  repository. The artifacts were downloaded with `gh run download` and checked: `extension-jar` is byte-identical to a local
+  `./gradlew build` of the same commit; `trivy-report` lists the 40 Java packages and the same 7 HIGH CVEs (text and JSON agree).
+  Not exercised yet: `release.yml` (see TODO).
+
+First scan result (JAR `otel-nifi-extension-1.4.0-all.jar`): 0 CRITICAL, 7 HIGH, all in the bundled Jackson 2.15.2:
+`jackson-core` (2 CVEs, fixed in 2.18.8/2.21.4 and later) and `jackson-databind` (5 CVEs, fixed in 2.18.8/2.21.4 and
+later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into the JAR. Not changed; see TODO.
+
+## Branch rules (GitHub rulesets)
+
+Defined in `.github/rulesets/*.json` and applied with the REST API (the files are the source of truth; GitHub does not
+read them by itself). Create: `gh api repos/bookworm-jimm/otel-nifi-extension/rulesets --method POST --input
+.github/rulesets/main.json`. Change an existing one: `... /rulesets/<id> --method PUT --input <file>` (ids: `gh api
+repos/bookworm-jimm/otel-nifi-extension/rulesets`). Rulesets are free for public repositories, also in a Free organization.
+
+| Branch | Rules | Who is exempt |
+|---|---|---|
+| `main` | Changes only through a pull request. The pull request must come from `develop` of this repository (required check `pr-source-is-develop`, reported by GitHub Actions only). Merge commits only. No force push, no delete. | nobody |
+| `develop` | Changes only through a pull request. No force push, no delete. Any member with write access can merge a pull request into it. | organization owners (always); today that is only `danielshiplett` |
+| any other branch | no rules | - |
+
+- **Only develop can merge into main.** Rulesets cannot restrict the source branch of a pull request, so
+  `.github/workflows/pr-source-check.yml` does: it fails unless the head is `develop` in this repository (a fork's branch
+  named `develop` fails too). It uses `pull_request`, not `pull_request_target`, because GitHub blocks that event by
+  default in public repositories since 2026-12-02. Limitation: with `pull_request` the workflow file comes from the pull
+  request, so a pull request that edits `pr-source-is-develop` can change its own check. This stops mistakes, not a person
+  who wants to get around it. Hardening if needed: require a review from a code owner of `.github/` on `main`, or allow
+  `pull_request_target` for this one workflow with an Actions event policy.
+- **"Except me".** A ruleset's bypass list takes roles, organization owners, teams and apps, not individual users. The
+  bypass is "organization owners", and `danielshiplett` is the only owner of `bookworm-jimm`. If another owner is added,
+  they can push to `develop` too. A team with only you in it would be the exact fix.
+- **Branches of other members.** They need the write role. The rules cannot stop a member from pushing to another member's
+  branch; any branch except `main` and `develop` is open to everyone with write access.
+- **Merge commits only on `main`.** Squash or rebase merges of `develop` into `main` would give `main` commits that
+  `develop` does not have, and the next pull request would show the old commits again. Relax it in `main.json` if you
+  prefer.
+- **Not set** (not requested): required approvals (0 now), required CI checks (`build-and-scan / ...`), code owners.
+- **Tested** with a temporary ruleset on a scratch branch with exactly the rules of `main` and no bypass, then removed: a
+  direct push was rejected (`Changes must be made through a pull request`, `Required status check "pr-source-is-develop" is
+  expected`), as were a force push and a branch delete, for an organization owner. (A first try only created a new
+  branch, which the rules do not block: they govern existing branches.) `danielshiplett`'s direct push to `develop` works
+  through the bypass. The check script was run locally for: develop, another branch, a fork's `develop`.
+
+## Releases only from main
+
+`release.yml` starts with a `check-branch` job that fails unless the run is on `refs/heads/main`; the build and the release
+need it, so a run from another branch or a tag stops before anything is built or created. Chosen in the "Use workflow
+from" box when starting the run. The script was tested locally for `main`, `develop` and a tag. **Not run on GitHub yet:**
+a `workflow_dispatch` only works for a workflow file on the default branch, so it can be started only after the file is on
+`main` (see TODO). Limitation: a person with write access could start a copy of the workflow edited on their own branch.
+The rules above do not prevent that. Hardening if needed: a `release` environment that only `main` may deploy to, with a
+required reviewer, and the release job using it.
+
+## Environment notes
+
+- The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
+  more than about half full; it recovered each time but runs were slow at times.
+
+## TODO
+
+- [ ] `PublisherLeaseSingletons.setContext` (Kafka publisher lease, `PublishAdvice`) calls `extractedContext.makeCurrent()`
+  and drops the returned `Scope`, so the context stays current on the NiFi thread after the publish. Same kind of bug as
+  the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
+  and Kafka is not part of the test stack.
+
+- [ ] After the pull request into `main` is merged: start `release.yml` from `develop` with a made-up tag (it must stop
+  in `check-branch`; the tag would not match the JAR version either, so nothing can be created), to check the
+  branch guard on GitHub.
+- [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
+  repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
+  code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
+- [ ] The extension JAR bundles Jackson 2.15.2 (via NiFi 1.22.0 dependencies) with 7 HIGH vulnerabilities (Trivy).
+  Decide whether the JAR needs to bundle Jackson at all (NiFi provides its own at run time), or pin a fixed version.
+
+## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
+
+Only `docker/compose.yml` was changed for the trial (image `apache/nifi:2.12.0`, Java 21.0.12, agent 2.34.0,
+extension built as is). Result: the agent and the extension load with no errors, and 6 of 7 integration tests pass.
+
+- [ ] **FAILED: `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`** (timeout after 3 minutes). SplitText
+  produced one split (`fragment.count=1`) instead of three, and only one `LogAttribute` ran, so there were not three
+  linked spans to find. Probable cause [INFERENCE, not checked]: the test flow (`Flows.java`, `split` flow) sets
+  `GenerateFlowFile` with the property `generate-ff-custom-text`; NiFi 2.x probably renamed it (to `Custom Text`), so
+  the property was ignored and the three input lines were never generated. A test-input problem, not an extension
+  bug, until shown otherwise. Until fixed, `use-links-processors` is not shown to work on 2.12.0.
+- [ ] `external-propagation-processors` was untested at the time of the trial. It is tested on 1.22.0 now (ListS3);
+  not run on 2.12.0.
+- [ ] Not tried on 2.12.0: any processor type outside the simple test flows.
+- [ ] To adopt 2.12.0 later: also restore `compileJava` to Java 25/release 25 (see "Temporary change: Java 8
+  bytecode"; 2.12.0 runs Java 21), and fix the split test input above.
+
+### Changes needed to run NiFi 2.12.0 over plain HTTP (recorded; reverted)
+
+The 2.x image starts HTTPS only (port 8443, generated single-user login). `NIFI_WEB_HTTP_PORT` is ignored, and nothing
+answered on 8080. `start.sh` re-applies the HTTPS settings, so they must be changed after its `prop_replace` calls and
+before NiFi launches. Setting the HTTPS port to blank alone is not enough: NiFi still tried to load
+`./conf/keystore.p12` (which is only generated on an HTTPS start) and failed with "Failed to load Key Store". So the
+keystore and truststore properties are blanked too.
+
+Change in `docker/compose.yml`, service `nifi`:
+
+```diff
+-    image: apache/nifi:1.22.0
++    image: apache/nifi:2.12.0
+ ...
+         { echo; echo '# BEGIN otel'; cat /opt/nifi/otel/bootstrap-otel.conf; echo '# END otel'; } >> conf/bootstrap.conf
+-        exec ../scripts/start.sh
++        # Run a copy of the image's start script that, right before NiFi launches, switches to plain HTTP on 8080
++        # without authentication (NiFi 1.x style).
++        sed 's|^"$${NIFI_HOME}/bin/nifi.sh" run &|prop_replace nifi.web.https.port ""; prop_replace nifi.web.https.host ""; prop_replace nifi.web.http.port 8080; prop_replace nifi.web.http.host 0.0.0.0; prop_replace nifi.remote.input.secure false; prop_replace nifi.security.user.authorizer ""; prop_replace nifi.security.user.login.identity.provider ""; for k in keystore keystoreType keystorePasswd keyPasswd truststore truststoreType truststorePasswd; do prop_replace nifi.security.$$k ""; done\n&|' ../scripts/start.sh > /tmp/start-http.sh
++        exec sh /tmp/start-http.sh
+```
+
+Notes: `$$` is Compose's escape for `$`. With these changes `http://localhost:8080/nifi-api/flow/about` answers with
+version 2.12.0, `scripts/nifi-flows` works unchanged, and the REST calls used by the tests work. The `start.sh` patch
+depends on the line `"${NIFI_HOME}/bin/nifi.sh" run &` in the image's script; re-check it when the version changes.
+
+## external-propagation-processors
+
+What it does (from `ProcessSessionSingletons.getDefaultContext`): for a processor in the list, the parent of a new flow
+file span is the context that is current when the flow file is created or read; for all others it is the root context.
+A `traceparent` attribute on the flow file still wins. The current context on a processor thread is whatever the agent
+handed to it. Example: when a processor is run through `PUT /nifi-api/processors/{id}/run-status`, the REST call's
+server span is current, and a processor in the list joins that trace.
+
+- Test `processorInExternalPropagationListUsesTheAmbientContext`: `bootstrap-otel.conf` lists `ListFile` (flow
+  `external`: ListFile -> LogAttribute, listing the one file in NiFi's `extensions` directory, which only has the test
+  NAR). The listed flow file and its downstream span are in the trace of the REST call. Control: GenerateFlowFile (flow
+  `chain`), started the same way but not listed, is a root span in a trace of its own. Not `GenerateFlowFile` as the
+  listed processor, so that the `chain` traces you explore stay free of the REST call; not `ListS3`, because the S3
+  design below needs ListS3 to start its own traces. The test failed when the option did not list the processor
+  (checked earlier with ListS3 listed and the option set to `TestProcessorA`).
+- Observation (not changed): the span scope of a flow file stays open until the session is committed. For a listed
+  processor that creates several flow files in one run (ListS3 with several objects), span 2 becomes a child of span
+  1, span 3 of span 2, and so on: a chain N deep instead of N siblings. Another reason not to list ListS3.
+
+## S3 objects with trace context in their metadata
+
+Design: the producer of the objects (not ours) stores W3C `traceparent` and `tracestate` as S3 user metadata
+(`x-amz-meta-traceparent`, `x-amz-meta-tracestate`). In NiFi: ListS3 -> custom processor -> FetchS3Object -> ... ListS3
+starts a trace of its own for each object. The custom processor starts a span in the producer's trace (parent = the span
+from the metadata) with a link to the ListS3 span, and writes its own span's context to the flow file's `traceparent` and
+`tracestate` attributes. FetchS3Object and everything after it are then spans of the producer's trace.
+
+Validated with `ContinueTraceFromAttributes` (test NAR built from `src/itProcessor`, mounted into NiFi's NAR autoload
+directory by `docker/compose.yml`; it stands in for the real processor and can serve as a reference). Test
+`customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata`, flow `s3` (`scripts/nifi-flows provision s3`,
+`send s3 -n 3`). Per object, two traces:
+
+- Producer's trace: `Process S3 Object` (the processor's span, kind CONSUMER, parent = span id from the metadata, trace
+  state = the metadata's `tracestate`) -> `FetchS3Object:Fetch` (+ `S3.GetObject`) -> `LogAttribute:Log`.
+- NiFi trace: `ListS3:List` (root, + `S3.ListObjects`, `S3.GetObjectMetadata`). `Process S3 Object` links to it. The NiFi
+  trace has no link back and no other NiFi spans; the connection from that side is the span's attribute
+  `nifi.attributes.s3.user.metadata.traceparent`.
+
+How it works and what to know:
+
+- **The processor must be named with `NoOTEL`.** At transfer the extension writes the context of its own span for the flow
+  file to `traceparent` (`handleTransferFlowFile`), so a processor cannot move the flow file to another trace while the
+  extension traces it. Checked: with the same flow and the processor not tagged, FetchS3Object and Log stay in the NiFi
+  trace and the test fails. A `NoOTEL` processor has no extension span, so the `traceparent`/`tracestate` it writes stay on
+  the flow file and the next processor's span uses them as parent. Cost: the extension logs `No active span for flow file
+  found` (WARN) once per flow file the processor transfers, and the processor has no extension span of its own (its own
+  span is the one in the producer's trace).
+- Neither the agent nor this extension reads trace context from S3 object metadata. The agent's AWS SDK instrumentation
+  creates client spans and injects context into HTTP headers; its messaging propagation for AWS is for SQS/SNS message
+  attributes. The extension only extracts from the flow file attribute named `traceparent`. So a processor has to do it.
+- ListS3 needs "Write User Metadata" = true; the metadata then arrives as flow file attributes
+  `s3.user.metadata.traceparent` and `s3.user.metadata.tracestate` (S3 lower-cases metadata keys). Cost: one extra
+  `S3.GetObjectMetadata` (HEAD) request per object.
+- ListS3 (not in `external-propagation-processors`) starts one trace per object, not one trace per listing.
+- The link target is the context in the plain `traceparent` attribute when the processor runs, which is the ListS3 span
+  (the extension set it when ListS3 transferred the flow file).
+- Objects whose metadata has no valid `traceparent`: the processor's span then has no parent from the metadata and is a
+  new root trace (the extraction gives an empty context) [INFERENCE, not tested]; decide what the real processor should do.
+
+Findings to know about (not changed):
+
+- FetchS3Object (1.22.0) also copies the object's user metadata to flow file attributes without prefix: `traceparent` and
+  `tracestate` are set to the producer's values (visible in the Fetch span's `nifi.attributes.traceparent`). The extension
+  overwrites `traceparent` at transfer, but only writes `tracestate` when the span has one. In this flow the Fetch span
+  is in the producer's trace, so the values it leaves are consistent with it.
+- Superseded: the first version put the processor after FetchS3Object. Then the flow file stayed in the NiFi trace
+  (ListS3 -> Fetch -> processor's extension span -> Log), and the processor's span in the producer's trace linked to the
+  Fetch span.
+
+How it was explored: `scripts/nifi-flows provision s3 && scripts/nifi-flows send s3 -n 3`, then Tempo
+(`{ span.nifi.processgroup.name = "s3" }`).
