@@ -10,8 +10,10 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.TextMapGetter;
 import io.opentelemetry.context.propagation.TextMapPropagator;
+import io.opentelemetry.context.propagation.TextMapSetter;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,7 +37,13 @@ import org.apache.nifi.processor.exception.ProcessException;
  * <p>For each flow file it starts a span whose parent is the context from those attributes and
  * which links to the span that handed the flow file over (the context in the plain {@code
  * traceparent} attribute that the OpenTelemetry extension for NiFi sets when a processor transfers a
- * flow file), so both traces stay connected.
+ * flow file), so both traces stay connected. It then writes the context of its own span to the plain
+ * {@code traceparent} and {@code tracestate} attributes, so the spans of the processors after it
+ * are in the producer's trace.
+ *
+ * <p>The processor has to be named with {@code NoOTEL}: the extension would otherwise start a span
+ * of its own for the flow file and overwrite {@code traceparent} with it when the flow file is
+ * transferred.
  */
 @Tags({"opentelemetry", "tracing", "test"})
 @CapabilityDescription(
@@ -100,12 +108,23 @@ public class ContinueTraceFromAttributes extends AbstractProcessor {
       builder.addLink(previous);
     }
     Span span = builder.startSpan();
+    Map<String, String> next = new HashMap<>();
     try (Scope ignored = span.makeCurrent()) {
       span.setAttribute("s3.object.key", String.valueOf(attributes.get("filename")));
+      propagator.inject(Context.root().with(span), next, MapSetter.INSTANCE);
     } finally {
       span.end();
     }
-    session.transfer(flowFile, SUCCESS);
+    session.transfer(session.putAllAttributes(flowFile, next), SUCCESS);
+  }
+
+  private enum MapSetter implements TextMapSetter<Map<String, String>> {
+    INSTANCE;
+
+    @Override
+    public void set(Map<String, String> carrier, String key, String value) {
+      carrier.put(key, value);
+    }
   }
 
   /** Reads {@code <prefix><key>} from the flow file attributes. */

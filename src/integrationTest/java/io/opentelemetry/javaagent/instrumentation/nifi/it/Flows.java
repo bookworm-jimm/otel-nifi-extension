@@ -26,9 +26,10 @@ import java.util.concurrent.ThreadLocalRandom;
  *   <li>{@code listen-http}: ListenHTTP -> LogAttribute (input arrives over HTTP)
  *   <li>{@code external}: ListFile -> LogAttribute (ListFile is configured in
  *       external-propagation-processors; it lists the one file in NiFi's extensions directory)
- *   <li>{@code s3}: ListS3 -> FetchS3Object -> ContinueTraceFromAttributes -> LogAttribute (reads
+ *   <li>{@code s3}: ListS3 -> ContinueTraceFromAttributes -> FetchS3Object -> LogAttribute (reads
  *       from the object store of docker/compose.yml; the objects carry a traceparent and tracestate
- *       as user metadata, which the test processor continues)
+ *       as user metadata, which the test processor continues; it is named with NoOTEL, see its
+ *       documentation)
  * </ul>
  *
  * Flows that start with GenerateFlowFile, ListFile or ListS3 are on demand: that processor is never
@@ -158,12 +159,12 @@ final class Flows {
                 groupId, FETCH_S3, "Fetch" + suffix, s3, List.of("failure"), "0 sec");
         Processor continueTrace =
             nifi.createProcessor(
-                groupId, CONTINUE_TRACE, "Continue" + suffix, Map.of(), List.of(), "0 sec");
+                groupId, CONTINUE_TRACE, "ContinueNoOTEL" + suffix, Map.of(), List.of(), "0 sec");
         Processor log = logAttribute(nifi, groupId, "Log" + suffix);
-        nifi.connect(groupId, list, fetch, "success");
-        nifi.connect(groupId, fetch, continueTrace, "success");
-        nifi.connect(groupId, continueTrace, log, "success");
-        processors.addAll(List.of(list, fetch, continueTrace, log));
+        nifi.connect(groupId, list, continueTrace, "success");
+        nifi.connect(groupId, continueTrace, fetch, "success");
+        nifi.connect(groupId, fetch, log, "success");
+        processors.addAll(List.of(list, continueTrace, fetch, log));
       }
       default -> throw new IllegalArgumentException("Unknown flow '" + name + "'. Flows: " + NAMES);
     }

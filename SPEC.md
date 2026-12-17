@@ -58,7 +58,7 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `everyProcessorInAFlowGetsASpanInTheSameTrace` | `GenerateFlowFile -> UpdateAttribute -> LogAttribute` gives 3 spans in one trace, named `<Type>:<name>`, parent chain Generate -> Update -> Log, `nifi.*` attributes, `service.name=nifi`. |
 | `processorTaggedNoOtelGetsNoSpan` | A processor with `NoOTEL` in its name has no span; the others still do. |
 | `processorInExternalPropagationListUsesTheAmbientContext` | `external-propagation-processors=ListFile`: the ListFile and Log spans descend from the `PUT .../run-status` REST call that ran ListFile. Control: GenerateFlowFile, started the same way but not in the list, is a root span in a trace without the REST call. |
-| `customProcessorContinuesTheProducersTraceFromS3Metadata` | 3 objects stored with `traceparent`/`tracestate` metadata. ListS3 -> FetchS3Object -> `ContinueTraceFromAttributes`: its span is in the producer's trace (parent = metadata span id, tracestate kept) and links to the FetchS3Object span; the NiFi trace is ListS3 (root) -> Fetch -> Continue. |
+| `customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata` | 3 objects stored with `traceparent`/`tracestate` metadata. ListS3 -> `ContinueTraceFromAttributes` (named with `NoOTEL`) -> FetchS3Object -> LogAttribute: the processor's span is in the producer's trace (parent = metadata span id, tracestate kept) and links to the ListS3 span; FetchS3Object and LogAttribute are spans of the producer's trace; the NiFi trace holds only ListS3. |
 | `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
@@ -202,42 +202,52 @@ server span is current, and a processor in the list joins that trace.
 ## S3 objects with trace context in their metadata
 
 Design: the producer of the objects (not ours) stores W3C `traceparent` and `tracestate` as S3 user metadata
-(`x-amz-meta-traceparent`, `x-amz-meta-tracestate`). In NiFi: ListS3 -> FetchS3Object -> custom processor. ListS3 starts
-a trace of its own, FetchS3Object continues it, and the custom processor starts a span in the producer's trace that links
-to the FetchS3Object span.
+(`x-amz-meta-traceparent`, `x-amz-meta-tracestate`). In NiFi: ListS3 -> custom processor -> FetchS3Object -> ... ListS3
+starts a trace of its own for each object. The custom processor starts a span in the producer's trace (parent = the span
+from the metadata) with a link to the ListS3 span, and writes its own span's context to the flow file's `traceparent` and
+`tracestate` attributes. FetchS3Object and everything after it are then spans of the producer's trace.
 
 Validated with `ContinueTraceFromAttributes` (test NAR built from `src/itProcessor`, mounted into NiFi's NAR autoload
 directory by `docker/compose.yml`; it stands in for the real processor and can serve as a reference). Test
-`customProcessorContinuesTheProducersTraceFromS3Metadata`, flow `s3` (`scripts/nifi-flows provision s3`, `send s3 -n 3`):
+`customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata`, flow `s3` (`scripts/nifi-flows provision s3`,
+`send s3 -n 3`). Per object, two traces:
 
+- Producer's trace: `Process S3 Object` (the processor's span, kind CONSUMER, parent = span id from the metadata, trace
+  state = the metadata's `tracestate`) -> `FetchS3Object:Fetch` (+ `S3.GetObject`) -> `LogAttribute:Log`.
+- NiFi trace: `ListS3:List` (root, + `S3.ListObjects`, `S3.GetObjectMetadata`). `Process S3 Object` links to it. The NiFi
+  trace has no link back and no other NiFi spans; the connection from that side is the span's attribute
+  `nifi.attributes.s3.user.metadata.traceparent`.
+
+How it works and what to know:
+
+- **The processor must be named with `NoOTEL`.** At transfer the extension writes the context of its own span for the flow
+  file to `traceparent` (`handleTransferFlowFile`), so a processor cannot move the flow file to another trace while the
+  extension traces it. Checked: with the same flow and the processor not tagged, FetchS3Object and Log stay in the NiFi
+  trace and the test fails. A `NoOTEL` processor has no extension span, so the `traceparent`/`tracestate` it writes stay on
+  the flow file and the next processor's span uses them as parent. Cost: the extension logs `No active span for flow file
+  found` (WARN) once per flow file the processor transfers, and the processor has no extension span of its own (its own
+  span is the one in the producer's trace).
 - Neither the agent nor this extension reads trace context from S3 object metadata. The agent's AWS SDK instrumentation
-  creates client spans (`S3.ListObjects`, `S3.GetObjectMetadata`, `S3.GetObject`) and injects context into HTTP headers;
-  its messaging propagation for AWS is for SQS/SNS message attributes. The extension only extracts from the flow file
-  attribute named `traceparent`. So a processor has to do it, as in this design.
+  creates client spans and injects context into HTTP headers; its messaging propagation for AWS is for SQS/SNS message
+  attributes. The extension only extracts from the flow file attribute named `traceparent`. So a processor has to do it.
 - ListS3 needs "Write User Metadata" = true; the metadata then arrives as flow file attributes
   `s3.user.metadata.traceparent` and `s3.user.metadata.tracestate` (S3 lower-cases metadata keys). Cost: one extra
   `S3.GetObjectMetadata` (HEAD) request per object.
-- ListS3 (not in `external-propagation-processors`) starts one trace per object, not one trace per listing. Each trace:
-  `ListS3:List` (root) -> `FetchS3Object:Fetch` (+ `S3.GetObject`) -> custom processor's extension span -> `LogAttribute:Log`.
-- The processor's own span ("Process S3 Object", kind CONSUMER) is in the producer's trace: parent = the span id from the
-  metadata, trace state = the metadata's `tracestate`, one link to the FetchS3Object span (trace id of the NiFi trace).
-  The link is taken from the plain `traceparent` attribute, which the extension sets when FetchS3Object transfers the
-  flow file.
-- The flow file continues in the NiFi trace after the custom processor, not in the producer's trace: the extension sets
-  `traceparent` from its own span for the flow file at transfer, so a processor cannot change where the downstream
-  spans go. The NiFi trace has no link to the producer trace; the connection is visible from the link in the producer's
-  trace and from the attribute `nifi.attributes.s3.user.metadata.traceparent` on the NiFi spans.
+- ListS3 (not in `external-propagation-processors`) starts one trace per object, not one trace per listing.
+- The link target is the context in the plain `traceparent` attribute when the processor runs, which is the ListS3 span
+  (the extension set it when ListS3 transferred the flow file).
+- Objects whose metadata has no valid `traceparent`: the processor's span then has no parent from the metadata and is a
+  new root trace (the extraction gives an empty context) [INFERENCE, not tested]; decide what the real processor should do.
 
 Findings to know about (not changed):
 
 - FetchS3Object (1.22.0) also copies the object's user metadata to flow file attributes without prefix: `traceparent` and
   `tracestate` are set to the producer's values (visible in the Fetch span's `nifi.attributes.traceparent`). The extension
-  overwrites `traceparent` at transfer, but it only writes `tracestate` when the span has one, so the producer's `tracestate`
-  stays on the flow file. Effect: the spans after FetchS3Object in the NiFi trace carry the producer's `tracestate`
-  (cosmetic). Read `s3.user.metadata.*` in the processor, not the bare attributes.
-- [INFERENCE, not tested] A flow file whose span is skipped (processor name tagged `NoOTEL`) gets no injected `traceparent`,
-  so with FetchS3Object tagged `NoOTEL` the bare producer `traceparent` would survive and the next processor's span would
-  continue the producer's trace without any custom processor, at the cost of the Fetch span and the link.
+  overwrites `traceparent` at transfer, but only writes `tracestate` when the span has one. In this flow the Fetch span
+  is in the producer's trace, so the values it leaves are consistent with it.
+- Superseded: the first version put the processor after FetchS3Object. Then the flow file stayed in the NiFi trace
+  (ListS3 -> Fetch -> processor's extension span -> Log), and the processor's span in the producer's trace linked to the
+  Fetch span.
 
 How it was explored: `scripts/nifi-flows provision s3 && scripts/nifi-flows send s3 -n 3`, then Tempo
 (`{ span.nifi.processgroup.name = "s3" }`).
