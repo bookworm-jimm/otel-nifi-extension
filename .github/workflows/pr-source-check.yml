@@ -1,0 +1,30 @@
+# Pull requests into main must come from develop (in this repository, not a fork).
+# GitHub rulesets cannot restrict the source branch of a pull request, so this check does it:
+# the ruleset on main requires the check "pr-source-is-develop".
+#
+# It uses the plain pull_request event (pull_request_target is blocked by default in public repositories).
+# The workflow file therefore comes from the pull request itself. That is enough to stop honest mistakes, but a
+# pull request that edits this file can change its own check: review changes to .github/workflows/.
+name: PR source check
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited] # "edited" also covers a changed base branch
+
+permissions: {}
+
+jobs:
+  pr-source-is-develop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check where the pull request comes from
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$HEAD_REF" != "develop" ]; then
+            echo "::error::Only pull requests from develop in $GITHUB_REPOSITORY can be merged into main. This one comes from $HEAD_REPO:$HEAD_REF. Open the pull request against develop instead."
+            exit 1
+          fi
+          echo "OK: the pull request comes from $HEAD_REPO:$HEAD_REF"

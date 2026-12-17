@@ -1,5 +1,6 @@
 # Manual release: builds the JAR, scans it, and puts the JAR and the Trivy reports into a GitHub Release.
-# Nothing starts this workflow except "Run workflow" on the Actions tab. The release is a draft unless you untick
+# Nothing starts this workflow except "Run workflow" on the Actions tab, and it only releases from main: a run
+# started from any other branch (or a tag) stops in the first job. The release is a draft unless you untick
 # "draft"; a draft can be reviewed and published (or deleted) on the Releases page.
 name: Release
 
@@ -20,7 +21,20 @@ permissions:
   contents: read
 
 jobs:
+  # Releases are made from main only. "Use workflow from" must be main.
+  check-branch:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Only main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases can only be made from main, but this run is on '$GITHUB_REF'. Choose 'main' under 'Use workflow from'."
+            exit 1
+          fi
+
   build-and-scan:
+    needs: check-branch
     uses: ./.github/workflows/build.yml
 
   release:
