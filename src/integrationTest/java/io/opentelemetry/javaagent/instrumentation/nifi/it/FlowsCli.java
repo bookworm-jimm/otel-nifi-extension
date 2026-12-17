@@ -27,12 +27,14 @@ public final class FlowsCli {
         no-otel      like chain, the UpdateAttribute has NoOTEL in its name (no span for it)
         split        GenerateFlowFile -> SplitText -> LogAttribute (SplitText uses span links)
         listen-http  ListenHTTP -> LogAttribute; `send` POSTs with a new traceparent header
+        s3           ListS3 -> FetchS3Object -> LogAttribute; `send` stores N objects (with a traceparent
+                     user metadata entry) in the object store, then lists them once
 
-      Flows that start with GenerateFlowFile only produce data when you `send`.
+      Flows that start with GenerateFlowFile or ListS3 only produce data when you `send`.
 
       Environment (defaults match docker/compose.yml):
         NIFI_URL=http://localhost:8080  LISTEN_HTTP_URL=http://localhost:8081
-        GRAFANA_URL=http://localhost:3000
+        GRAFANA_URL=http://localhost:3000  S3_URL=http://localhost:9000
       """;
 
   private FlowsCli() {}
@@ -72,7 +74,10 @@ public final class FlowsCli {
         case "send" -> {
           Flow flow = existing(nifi, flowName(args));
           int count = count(args);
-          List<String> traceIds = Flows.send(nifi, flow, count, listenHttp);
+          List<String> traceIds;
+          try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
+            traceIds = Flows.send(nifi, flow, count, listenHttp, objectStore);
+          }
           System.out.println("Sent " + count + " message(s) to " + flow.name());
           traceIds.forEach(id -> System.out.println("  trace id " + id));
         }

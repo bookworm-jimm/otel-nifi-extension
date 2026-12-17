@@ -1,5 +1,5 @@
-# Apache NiFi 1.22 instrumented with the OpenTelemetry Java agent and this extension,
-# exporting traces through Grafana Alloy to Tempo, explorable in Grafana.
+# Apache NiFi 1.22 instrumented with the OpenTelemetry Java agent and this extension, an S3-compatible
+# object store (for ListS3/FetchS3Object), exporting traces through Grafana Alloy to Tempo, explorable in Grafana.
 #
 #   ./gradlew stageDockerAssets
 #   docker compose -f docker/compose.yml up -d
@@ -7,7 +7,7 @@
 # NiFi UI:  http://localhost:8080/nifi   (HTTP only, no authentication)
 # Grafana:  http://localhost:3000        (anonymous admin; Explore > Tempo)
 #
-# Host ports can be overridden with NIFI_PORT, LISTEN_HTTP_PORT, GRAFANA_PORT, TEMPO_PORT and ALLOY_UI_PORT.
+# Host ports can be overridden with NIFI_PORT, LISTEN_HTTP_PORT, S3_PORT, GRAFANA_PORT, TEMPO_PORT and ALLOY_UI_PORT.
 name: otel-nifi
 
 services:
@@ -35,6 +35,21 @@ services:
       - ../build/docker-assets/otel-nifi-extension.jar:/opt/nifi/otel/otel-nifi-extension.jar:ro
     depends_on:
       - alloy
+      - minio
+
+  # S3-compatible object store for the processors that consume from S3 (ListS3/FetchS3Object).
+  # minio/minio is no longer published on Docker Hub or Quay; pgsty/silo is a community fork of MinIO
+  # with the same S3 API and per-version tags. NiFi reaches it at http://minio:9000 (path-style access).
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: test-access-key
+      MINIO_ROOT_PASSWORD: test-secret-key
+    ports:
+      - "${S3_PORT:-9000}:9000"
+    tmpfs:
+      - /data
 
   alloy:
     image: grafana/alloy:v1.23.0

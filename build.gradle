@@ -137,6 +137,8 @@ dependencies {
   integrationTestImplementation("org.testcontainers:testcontainers:2.0.5")
   integrationTestImplementation("org.assertj:assertj-core:3.27.7")
   integrationTestImplementation("org.awaitility:awaitility:4.4.0")
+  integrationTestImplementation("software.amazon.awssdk:s3:2.61.2")
+  integrationTestImplementation("software.amazon.awssdk:url-connection-client:2.61.2")
   integrationTestImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
   integrationTestRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
 }

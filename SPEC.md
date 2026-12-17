@@ -22,15 +22,19 @@ Before upgrading to Apache NiFi 2.12.0 (later, not now), show that the extension
 
 ## Test stack (`docker/`)
 
-`docker/compose.yml` runs four services. Versions are pinned (no `latest`):
+`docker/compose.yml` runs five services. Versions are pinned (no `latest`):
 
 | Service | Image | Role |
 |---|---|---|
 | `nifi` | `apache/nifi:1.22.0` (Java 11) | Runs with the agent and this extension. HTTP on 8080, no authentication. |
+| `minio` | `pgsty/silo:RELEASE.2026-09-16T00-00-00Z` | S3-compatible object store for ListS3/FetchS3Object. Credentials `test-access-key`/`test-secret-key`, data in tmpfs. NiFi reaches it at `http://minio:9000`; host port 9000 (`S3_PORT`). |
 | `alloy` | `grafana/alloy:v1.23.0` | OTLP receiver (4317 gRPC, 4318 HTTP), forwards traces to Tempo. `docker/alloy/config.alloy` |
 | `tempo` | `grafana/tempo:2.10.11` | Trace storage, single binary, data in tmpfs. `docker/tempo/tempo.yaml` |
 | `grafana` | `grafana/grafana:13.4.0` | Explore traces. Anonymous admin, Tempo datasource provisioned. |
 
+- `minio/minio` (Docker Hub, removed Sept 2026) and `quay.io/minio/minio` (anonymous pulls refused since 24 Sept 2026)
+  can no longer be pulled, so the `minio` service uses `pgsty/silo`, a community fork of MinIO with the same S3 API and
+  per-version tags. Alternative: `cgr.dev/chainguard/minio` (only `latest`; pin by digest; runs as user 65532).
 - Tempo 3.x was not used: it is a re-architecture, and 2.10.x has the simple single-binary mode.
 - NiFi gets the agent settings by appending `docker/nifi/bootstrap-otel.conf` (`java.arg.20+`) to
   `conf/bootstrap.conf` at container start, as in the README. Additions to the README settings:
@@ -53,6 +57,7 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `grafanaHasWorkingTempoDatasource` | Grafana's provisioned Tempo datasource reports healthy. |
 | `everyProcessorInAFlowGetsASpanInTheSameTrace` | `GenerateFlowFile -> UpdateAttribute -> LogAttribute` gives 3 spans in one trace, named `<Type>:<name>`, parent chain Generate -> Update -> Log, `nifi.*` attributes, `service.name=nifi`. |
 | `processorTaggedNoOtelGetsNoSpan` | A processor with `NoOTEL` in its name has no span; the others still do. |
+| `processorInExternalPropagationListUsesTheAmbientContext` | `external-propagation-processors=ListS3`: ListS3 (3 objects), FetchS3Object and LogAttribute spans are all in the trace of the `PUT .../run-status` REST call that ran ListS3, and ListS3 spans descend from it. Control: GenerateFlowFile, started the same way but not in the list, is a root span in a trace without the REST call. |
 | `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
@@ -65,12 +70,10 @@ minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when m
 
 ## Status
 
-- [x] Stack comes up and `./gradlew integrationTest` passes (4 tests, ~1.5 min).
+- [x] Stack comes up and `./gradlew integrationTest` passes (8 tests, ~2.5 min).
 - [x] The three config options are read from configuration (log line test). Behavior is tested for
   `external-propagation-thread-prefixes` and `use-links-processors`.
-- [ ] `external-propagation-processors`: the value is read, but its behavior is not tested. It only has an
-  effect when a processor creates a flow file in `onTrigger` while an agent span is already current
-  (e.g. a JMS/Kafka consumer); no simple standard-processor flow does that.
+- [x] `external-propagation-processors` is tested with ListS3 (see "external-propagation-processors and S3" below).
 - [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
   Kafka processors, error status from `ComponentLog.error`.
 
@@ -108,13 +111,14 @@ Flows are defined once in `Flows.java` and used by both the tests and the CLI (`
 
 ```bash
 ./gradlew stageDockerAssets && docker compose -f docker/compose.yml up -d
-scripts/nifi-flows provision all     # chain, no-otel, split, listen-http
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, s3
+scripts/nifi-flows send s3 -n 3      # store 3 objects (with traceparent user metadata) in the object store, list them once
 scripts/nifi-flows send chain -n 5   # run GenerateFlowFile 5 times (on demand, never scheduled)
 scripts/nifi-flows send listen-http  # POST with a new traceparent; prints the trace id
 scripts/nifi-flows list | stop | start | delete <flow|all>
 ```
 
-- Defaults match `docker/compose.yml`; override with `NIFI_URL`, `LISTEN_HTTP_URL`, `GRAFANA_URL`.
+- Defaults match `docker/compose.yml`; override with `NIFI_URL`, `LISTEN_HTTP_URL`, `S3_URL`, `GRAFANA_URL`.
 - NiFi's `conf/` is a volume, so flows survive `docker compose restart`/`up --force-recreate`. Use `down -v` to reset.
   The entrypoint replaces its `# BEGIN otel`/`# END otel` block in `bootstrap.conf` on every start.
 - Tempo makes new traces searchable after roughly 10-30 s.
@@ -143,8 +147,8 @@ extension built as is). Result: the agent and the extension load with no errors,
   `GenerateFlowFile` with the property `generate-ff-custom-text`; NiFi 2.x probably renamed it (to `Custom Text`), so
   the property was ignored and the three input lines were never generated. A test-input problem, not an extension
   bug, until shown otherwise. Until fixed, `use-links-processors` is not shown to work on 2.12.0.
-- [ ] **`external-propagation-processors` is untested** (on 1.22.0 and on 2.12.0). Only the value being read is
-  checked. See "What is not proven" above.
+- [ ] `external-propagation-processors` was untested at the time of the trial. It is tested on 1.22.0 now (ListS3);
+  not run on 2.12.0.
 - [ ] Not tried on 2.12.0: any processor type outside the simple test flows.
 - [ ] To adopt 2.12.0 later: also restore `compileJava` to Java 25/release 25 (see "Temporary change: Java 8
   bytecode"; 2.12.0 runs Java 21), and fix the split test input above.
@@ -174,3 +178,32 @@ Change in `docker/compose.yml`, service `nifi`:
 Notes: `$$` is Compose's escape for `$`. With these changes `http://localhost:8080/nifi-api/flow/about` answers with
 version 2.12.0, `scripts/nifi-flows` works unchanged, and the REST calls used by the tests work. The `start.sh` patch
 depends on the line `"${NIFI_HOME}/bin/nifi.sh" run &` in the image's script; re-check it when the version changes.
+
+## external-propagation-processors and S3
+
+Is S3 object metadata a supported way to propagate OpenTelemetry context? No. Neither the OpenTelemetry Java agent
+nor this extension reads or writes trace context in S3 object metadata. The agent's AWS SDK instrumentation creates
+client spans (`S3.ListObjects`, `S3.GetObjectMetadata`, `S3.GetObject`, ...) and injects context into the HTTP request
+headers; the messaging propagation it has for AWS is for SQS/SNS message attributes. Checked on NiFi 1.22.0 with
+objects stored with `x-amz-meta-traceparent`: ListS3 (with "Write User Metadata") exposes it as the flow file attribute
+`s3.user.metadata.traceparent`, but the extension only extracts context from the attribute named `traceparent`
+(`FlowFileAttributesTextMapGetter`), so the trace ID stored in the metadata never appears in Tempo (404).
+A producer can still store a `traceparent` in the metadata, but something has to copy it into the `traceparent`
+attribute before the first span of the flow file starts, and ListS3 creates the flow file and its span in one step.
+Not done; it would need a code change (e.g. a configurable attribute prefix in the getter) and a decision.
+
+What `external-propagation-processors` does (from `ProcessSessionSingletons.getDefaultContext`): for a processor in
+the list, the parent of a new flow file span is the context that is current when the flow file is created or read; for
+all others it is the root context. A `traceparent` attribute on the flow file still wins. With S3 the current context is
+the one the agent hands to the processor thread: when ListS3 is run through `PUT /nifi-api/processors/{id}/run-status`,
+the REST call's server span is current, and with `ListS3` in the list its spans (and everything downstream) join that
+trace. This is what the test checks.
+
+Observation (not changed): the span scope of a flow file stays open until the session is committed. So with ListS3 in
+the list and several objects listed in one run, flow file span 2 is a child of flow file span 1, span 3 of span 2, and
+the `S3.GetObjectMetadata` client calls in between are children of the previous flow file span. A listing of N objects
+makes a chain N deep instead of N siblings. Probably not what you want for large listings; decide before using
+`ListS3` in the option in production.
+
+How it was explored: `scripts/nifi-flows provision s3 && scripts/nifi-flows send s3 -n 3`, then looking at the trace in
+Tempo (`{ span.nifi.processgroup.name = "s3" }`).

@@ -62,8 +62,8 @@ processor's **name** on the canvas
 
 ## Local test stack
 
-`docker/compose.yml` starts Apache NiFi 1.22.0 with the agent and this extension, plus Grafana Alloy, Tempo and
-Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
+`docker/compose.yml` starts Apache NiFi 1.22.0 with the agent and this extension, an S3-compatible object store, plus
+Grafana Alloy, Tempo and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
 
 ```bash
 ./gradlew stageDockerAssets
@@ -75,7 +75,7 @@ NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:
 Provision small flows and send test data to them (for exploring spans in Grafana):
 
 ```bash
-scripts/nifi-flows provision all     # chain, no-otel, split, listen-http
+scripts/nifi-flows provision all     # chain, no-otel, split, listen-http, s3
 scripts/nifi-flows send chain -n 5
 scripts/nifi-flows help
 ```

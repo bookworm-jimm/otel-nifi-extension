@@ -74,7 +74,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "chain", suffix);
     List<Span> spans;
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
       spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -110,7 +110,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "no-otel", suffix);
     List<Span> spans;
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
       spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -129,7 +129,7 @@ class NiFiTracingIT {
     String suffix = suffix();
     Flow flow = Flows.provision(nifi, "chain", suffix);
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
       // the extension logs its settings when the first flow file is handled
       await("extension config log line")
           .atMost(Duration.ofMinutes(1))
@@ -141,7 +141,7 @@ class NiFiTracingIT {
         .anyMatch(
             line ->
                 line.contains(
-                    "external-propagation-processors=[TestProcessorA, TestProcessorB],"
+                    "external-propagation-processors=[ListS3],"
                         + " use-links-processors=[SplitText],"
                         + " external-propagation-thread-prefixes=[Listen]"));
   }
@@ -157,7 +157,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "listen-http", suffix);
     List<Span> spans;
     try {
-      String traceId = Flows.send(nifi, flow, 1, stack.listenHttpUri()).get(0);
+      String traceId = Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore()).get(0);
       spans = awaitSpans(traceId, spansFor("Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -180,7 +180,7 @@ class NiFiTracingIT {
     String suffix = suffix();
     Flow flow = Flows.provision(nifi, "split", suffix);
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
       String generateComponent = "Generate" + suffix;
       String splitComponent = "Split" + suffix;
       AtomicReference<List<Span>> linked = new AtomicReference<>();
@@ -221,6 +221,78 @@ class NiFiTracingIT {
     } finally {
       Flows.stop(nifi, flow);
     }
+  }
+
+  /**
+   * external-propagation-processors: a processor in the list (ListS3) takes the context that is
+   * current when it runs as the parent of its flow file spans, where other processors start a new
+   * trace. Here the ambient context is the NiFi REST call that triggers the run
+   * ({@code PUT .../run-status}), which the agent hands to the processor thread. GenerateFlowFile,
+   * triggered the same way but not in the list, is the control.
+   *
+   * <p>S3 object metadata is not part of this: the {@code traceparent} stored as user metadata of
+   * the objects is only visible as the flow file attribute {@code s3.user.metadata.traceparent}.
+   */
+  @Test
+  void processorInExternalPropagationListUsesTheAmbientContext() {
+    String suffix = suffix();
+    Flow s3 = Flows.provision(nifi, "s3", suffix);
+    Flow chain = Flows.provision(nifi, "chain", suffix);
+    List<Span> listed;
+    List<Span> generated;
+    try {
+      Flows.send(nifi, s3, 3, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, chain, 1, stack.listenHttpUri(), stack.objectStore());
+      listed =
+          awaitTrace(
+              "List" + suffix,
+              spans ->
+                  spans.stream()
+                          .filter(span -> ("Log" + suffix).equals(span.attributes().get("nifi.component.name")))
+                          .count()
+                      == 3);
+      generated =
+          awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
+    } finally {
+      Flows.stop(nifi, s3);
+      Flows.stop(nifi, chain);
+    }
+
+    // The listing, the fetches and the logging of all three objects hang below the REST call that ran ListS3.
+    Span trigger =
+        listed.stream()
+            .filter(span -> span.name().startsWith("PUT /nifi-api/processors/"))
+            .findFirst()
+            .orElseThrow();
+    List<Span> listSpans = componentSpans(listed, "List" + suffix);
+    assertThat(listSpans).hasSize(3);
+    assertThat(listSpans).allSatisfy(span -> assertThat(isDescendant(span, trigger, listed)).isTrue());
+    assertThat(componentSpans(listed, "Fetch" + suffix)).hasSize(3);
+
+    // Control: also started with run-status, but not in the list: a trace of its own, without the REST call.
+    assertThat(byComponent(generated, "Generate" + suffix).parentSpanId()).isEmpty();
+    assertThat(generated).noneMatch(span -> span.name().startsWith("PUT /nifi-api/"));
+  }
+
+  private static List<Span> componentSpans(List<Span> spans, String componentName) {
+    return spans.stream()
+        .filter(span -> componentName.equals(span.attributes().get("nifi.component.name")))
+        .toList();
+  }
+
+  private static boolean isDescendant(Span span, Span ancestor, List<Span> all) {
+    Span current = span;
+    while (!current.parentSpanId().isEmpty()) {
+      if (current.parentSpanId().equals(ancestor.spanId())) {
+        return true;
+      }
+      String parentId = current.parentSpanId();
+      current = all.stream().filter(s -> s.spanId().equals(parentId)).findFirst().orElse(null);
+      if (current == null) {
+        return false;
+      }
+    }
+    return false;
   }
 
   private static String suffix() {

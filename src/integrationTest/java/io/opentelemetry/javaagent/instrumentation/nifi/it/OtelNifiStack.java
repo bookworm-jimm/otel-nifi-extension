@@ -14,16 +14,18 @@ import org.testcontainers.containers.ComposeContainer;
 import org.testcontainers.containers.output.OutputFrame;
 
 /**
- * Starts docker/compose.yml (NiFi + agent + extension, Alloy, Tempo, Grafana) on free host ports
+ * Starts docker/compose.yml (NiFi + agent + extension, S3 object store, Alloy, Tempo, Grafana) on free host ports
  * and keeps the container output so it can be inspected after a failure.
  */
 final class OtelNifiStack implements AutoCloseable {
-  private static final List<String> SERVICES = List.of("nifi", "alloy", "tempo", "grafana");
+  private static final List<String> SERVICES = List.of("nifi", "minio", "alloy", "tempo", "grafana");
 
   private final ComposeContainer compose;
+  private ObjectStore objectStore;
   private final Map<String, List<String>> logs = new java.util.LinkedHashMap<>();
   private final int nifiPort = freePort();
   private final int listenHttpPort = freePort();
+  private final int s3Port = freePort();
   private final int tempoPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
@@ -36,6 +38,7 @@ final class OtelNifiStack implements AutoCloseable {
                 Map.of(
                     "NIFI_PORT", String.valueOf(nifiPort),
                     "LISTEN_HTTP_PORT", String.valueOf(listenHttpPort),
+                    "S3_PORT", String.valueOf(s3Port),
                     "TEMPO_PORT", String.valueOf(tempoPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
@@ -57,6 +60,14 @@ final class OtelNifiStack implements AutoCloseable {
 
   URI listenHttpUri() {
     return URI.create("http://localhost:" + listenHttpPort);
+  }
+
+  /** Client for the S3-compatible object store. */
+  synchronized ObjectStore objectStore() {
+    if (objectStore == null) {
+      objectStore = new ObjectStore(URI.create("http://localhost:" + s3Port));
+    }
+    return objectStore;
   }
 
   URI tempoUri() {
@@ -81,7 +92,10 @@ final class OtelNifiStack implements AutoCloseable {
   }
 
   @Override
-  public void close() {
+  public synchronized void close() {
+    if (objectStore != null) {
+      objectStore.close();
+    }
     compose.stop();
   }
 
