@@ -27,7 +27,10 @@ ext {
 
           // these lines are managed by .github/scripts/update-version.sh
           opentelemetryJavaagent     : "2.34.0",
-          opentelemetryJavaagentAlpha: "2.34.0-alpha"
+          opentelemetryJavaagentAlpha: "2.34.0-alpha",
+
+          // Apache NiFi that the extension is built against and that docker/compose.yml runs
+          nifi                       : "2.12.0"
   ]
 
   deps = [
@@ -68,12 +71,12 @@ dependencies {
   compileOnly deps.autoservice
   annotationProcessor deps.autoservice
 
-  implementation("org.apache.nifi:nifi-api:2.12.0")
-  implementation("org.apache.nifi:nifi-framework-core-api:2.12.0")
+  implementation("org.apache.nifi:nifi-api:${versions.nifi}")
+  implementation("org.apache.nifi:nifi-framework-core-api:${versions.nifi}")
   // Triggerable and ComponentAuthorizable, supertypes of Connectable. The nifi-framework-core-api POM lists this
   // module without a version in 2.x, so Gradle drops it and it must be declared here.
-  implementation("org.apache.nifi:nifi-framework-api:2.12.0")
-  compileOnly("org.apache.nifi:nifi-repository-models:2.12.0")
+  implementation("org.apache.nifi:nifi-framework-api:${versions.nifi}")
+  compileOnly("org.apache.nifi:nifi-repository-models:${versions.nifi}")
   compileOnly("org.apache.kafka:kafka-clients:2.6.3")
 
   //Otel Java instrumentation that we use and extend during integration tests
@@ -157,7 +160,7 @@ dependencies {
 }
 
 dependencies {
-  itProcessorCompileOnly("org.apache.nifi:nifi-api:2.12.0")
+  itProcessorCompileOnly("org.apache.nifi:nifi-api:${versions.nifi}")
   itProcessorImplementation(platform("io.opentelemetry:opentelemetry-bom:${versions.opentelemetrySdk}"))
   // Bundled in the NAR: the agent instruments the OpenTelemetry API wherever it is loaded.
   itProcessorImplementation("io.opentelemetry:opentelemetry-api")
@@ -230,9 +233,20 @@ tasks.register("integrationTest", Test) {
 }
 
 muzzle {
+  // The instrumented classes (Connectable, ProcessGroup) are in nifi-framework-core-api, which brings nifi-api along.
+  // From the NiFi version the extension is built against upwards: older versions are not supported.
   pass {
     group.set("org.apache.nifi")
-    module.set("nifi-api")
-    versions.set("(,)")
+    module.set("nifi-framework-core-api")
+    // (inside this block `versions` is the directive's own property, so the project's map is reached through ext)
+    versions.set("[${project.ext.versions.nifi},)")
+    // Supertypes of Connectable. Their POM entry has no version in 2.x, so they are not resolved transitively.
+    extraDependency("org.apache.nifi:nifi-framework-api:${project.ext.versions.nifi}")
+    // StandardProvenanceReporter and StandardProcessSession, which the instrumentation modules look for.
+    extraDependency("org.apache.nifi:nifi-framework-core:${project.ext.versions.nifi}")
+    // TODO: the Kafka instrumentation targets org.apache.nifi.processors.kafka.pubsub.ConsumerLease/PublisherLease,
+    // which NiFi 2.x no longer has (ConsumeKafka/PublishKafka were rewritten). It never matches on 2.12.0, so muzzle
+    // cannot pass it. Excluded until it is ported; see SPEC.md.
+    excludeInstrumentationModule("io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0.NiFiKafkaInstrumentationModule")
   }
 }

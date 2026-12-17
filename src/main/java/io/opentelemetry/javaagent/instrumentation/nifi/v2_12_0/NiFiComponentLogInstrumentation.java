@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.javaagent.bootstrap.Java8BytecodeBridge;

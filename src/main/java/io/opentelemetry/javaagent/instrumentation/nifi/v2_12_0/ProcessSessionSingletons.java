@@ -1,4 +1,4 @@
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.incubator.config.DeclarativeConfigProperties;

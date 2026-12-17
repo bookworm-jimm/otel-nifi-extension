@@ -52,6 +52,8 @@ final class Flows {
   private static final String LIST_FILE = "org.apache.nifi.processors.standard.ListFile";
   private static final String LIST_S3 = "org.apache.nifi.processors.aws.s3.ListS3";
   private static final String FETCH_S3 = "org.apache.nifi.processors.aws.s3.FetchS3Object";
+  private static final String AWS_CREDENTIALS =
+      "org.apache.nifi.processors.aws.credentials.provider.service.AWSCredentialsProviderControllerService";
   private static final String CONTINUE_TRACE =
       "io.opentelemetry.javaagent.instrumentation.nifi.itprocessor.ContinueTraceFromAttributes";
 
@@ -102,7 +104,7 @@ final class Flows {
       }
       case "split" -> {
         Processor generate =
-            generator(nifi, groupId, "Generate" + suffix, Map.of("Data Format", "Text", "generate-ff-custom-text", "one\ntwo\nthree\n"));
+            generator(nifi, groupId, "Generate" + suffix, Map.of("Data Format", "Text", "Custom Text", "one\ntwo\nthree\n"));
         Processor split =
             nifi.createProcessor(
                 groupId,
@@ -135,7 +137,8 @@ final class Flows {
                 groupId,
                 LIST_FILE,
                 "ListFile" + suffix,
-                Map.of("Input Directory", "/opt/nifi/nifi-current/extensions"),
+                // one file that docker/compose.yml always mounts (NiFi 1.x listed the test NAR in extensions/)
+                Map.of("Input Directory", "/opt/nifi/otel", "File Filter", "bootstrap-otel\\.conf"),
                 List.of(),
                 "0 sec");
         Processor log = logAttribute(nifi, groupId, "Log" + suffix);
@@ -143,15 +146,25 @@ final class Flows {
         processors.addAll(List.of(list, log));
       }
       case "s3" -> {
+        // NiFi 2.x has no access key properties on the S3 processors: credentials come from a controller service.
+        String credentials =
+            nifi.createControllerService(
+                groupId,
+                AWS_CREDENTIALS,
+                "Credentials" + suffix,
+                Map.of(
+                    "Access Key ID", ObjectStore.ACCESS_KEY,
+                    "Secret Access Key", ObjectStore.SECRET_KEY));
         Map<String, String> s3 =
             Map.of(
                 "Bucket", S3_BUCKET,
                 "Region", ObjectStore.REGION,
-                "Access Key", ObjectStore.ACCESS_KEY,
-                "Secret Key", ObjectStore.SECRET_KEY,
-                "Endpoint Override URL", ObjectStore.NIFI_ENDPOINT);
+                "AWS Credentials Provider Service", credentials,
+                "Endpoint Override URL", ObjectStore.NIFI_ENDPOINT,
+                // the object store is reached as http://minio:9000, not as <bucket>.minio
+                "Use Path Style Access", "true");
         Map<String, String> listProperties = new java.util.HashMap<>(s3);
-        listProperties.put("write-s3-user-metadata", "true");
+        listProperties.put("Write User Metadata", "true");
         Processor list =
             nifi.createProcessor(groupId, LIST_S3, "List" + suffix, listProperties, List.of(), "0 sec");
         Processor fetch =
