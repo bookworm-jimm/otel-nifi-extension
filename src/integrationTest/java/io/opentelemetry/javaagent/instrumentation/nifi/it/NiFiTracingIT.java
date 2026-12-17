@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 /**
- * Runs NiFi 1.22 with the OpenTelemetry Java agent and this extension, as described in README.md
+ * Runs NiFi 2.12.0 with the OpenTelemetry Java agent and this extension, as described in README.md
  * (see docker/nifi/bootstrap-otel.conf for the extension options used here), runs the flows from
  * {@link Flows} and checks the resulting spans in Tempo.
  */

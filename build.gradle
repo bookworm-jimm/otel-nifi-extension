@@ -68,9 +68,12 @@ dependencies {
   compileOnly deps.autoservice
   annotationProcessor deps.autoservice
 
-  implementation("org.apache.nifi:nifi-api:1.22.0")
-  implementation("org.apache.nifi:nifi-framework-core-api:1.22.0")
-  compileOnly("org.apache.nifi:nifi-repository-models:1.22.0")
+  implementation("org.apache.nifi:nifi-api:2.12.0")
+  implementation("org.apache.nifi:nifi-framework-core-api:2.12.0")
+  // Triggerable and ComponentAuthorizable, supertypes of Connectable. The nifi-framework-core-api POM lists this
+  // module without a version in 2.x, so Gradle drops it and it must be declared here.
+  implementation("org.apache.nifi:nifi-framework-api:2.12.0")
+  compileOnly("org.apache.nifi:nifi-repository-models:2.12.0")
   compileOnly("org.apache.kafka:kafka-clients:2.6.3")
 
   //Otel Java instrumentation that we use and extend during integration tests
@@ -116,9 +119,8 @@ tasks {
   }
 
   compileJava {
-    // TEMPORARY: NiFi 1.22 runs on Java 11 (Java 8 is also supported), so the extension must not
-    // emit newer bytecode. Restore to 25 when moving to NiFi 2.x. See SPEC.md.
-    options.release.set(8)
+    // NiFi 2.12.0 (apache/nifi:2.12.0) runs on Java 21, so the extension must not emit newer bytecode.
+    options.release.set(21)
   }
 
   assemble.dependsOn(shadowJar)
@@ -155,15 +157,15 @@ dependencies {
 }
 
 dependencies {
-  itProcessorCompileOnly("org.apache.nifi:nifi-api:1.22.0")
+  itProcessorCompileOnly("org.apache.nifi:nifi-api:2.12.0")
   itProcessorImplementation(platform("io.opentelemetry:opentelemetry-bom:${versions.opentelemetrySdk}"))
   // Bundled in the NAR: the agent instruments the OpenTelemetry API wherever it is loaded.
   itProcessorImplementation("io.opentelemetry:opentelemetry-api")
 }
 
 tasks.named("compileItProcessorJava") {
-  // NiFi 1.22 runs on Java 11 (see compileJava above)
-  options.release.set(8)
+  // NiFi 2.12.0 runs on Java 21 (see compileJava above)
+  options.release.set(21)
 }
 
 tasks.register("itProcessorJar", Jar) {

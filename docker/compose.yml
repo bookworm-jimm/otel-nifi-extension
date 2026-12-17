@@ -1,4 +1,4 @@
-# Apache NiFi 1.22 instrumented with the OpenTelemetry Java agent and this extension, an S3-compatible
+# Apache NiFi 2.12.0 instrumented with the OpenTelemetry Java agent and this extension, an S3-compatible
 # object store (for ListS3/FetchS3Object), exporting traces through Grafana Alloy to Tempo, explorable in Grafana.
 #
 #   ./gradlew stageDockerAssets
@@ -12,7 +12,7 @@ name: otel-nifi
 
 services:
   nifi:
-    image: apache/nifi:1.22.0
+    image: apache/nifi:2.12.0
     # Append the OpenTelemetry java.arg.* lines to bootstrap.conf (as described in README.md),
     # then hand over to the image's normal start script.
     entrypoint:
@@ -22,7 +22,10 @@ services:
         # conf/ survives restarts (volume): replace the block from a previous start
         sed -i '/^# BEGIN otel$/,/^# END otel$/d' conf/bootstrap.conf
         { echo; echo '# BEGIN otel'; cat /opt/nifi/otel/bootstrap-otel.conf; echo '# END otel'; } >> conf/bootstrap.conf
-        exec ../scripts/start.sh
+        # Run a copy of the image's start script that, right before NiFi launches, switches to plain HTTP on 8080
+        # without authentication (NiFi 1.x style). The 2.x image only serves HTTPS.
+        sed 's|^"$${NIFI_HOME}/bin/nifi.sh" run &|prop_replace nifi.web.https.port ""; prop_replace nifi.web.https.host ""; prop_replace nifi.web.http.port 8080; prop_replace nifi.web.http.host 0.0.0.0; prop_replace nifi.remote.input.secure false; prop_replace nifi.security.user.authorizer ""; prop_replace nifi.security.user.login.identity.provider ""; for k in keystore keystoreType keystorePasswd keyPasswd truststore truststoreType truststorePasswd; do prop_replace nifi.security.$$k ""; done\n&|' ../scripts/start.sh > /tmp/start-http.sh
+        exec sh /tmp/start-http.sh
     environment:
       NIFI_WEB_HTTP_PORT: "8080"
     ports:
@@ -34,7 +37,8 @@ services:
       - ../build/docker-assets/opentelemetry-javaagent.jar:/opt/nifi/otel/opentelemetry-javaagent.jar:ro
       - ../build/docker-assets/otel-nifi-extension.jar:/opt/nifi/otel/otel-nifi-extension.jar:ro
       # test processor (ContinueTraceFromAttributes), picked up by NiFi's NAR autoload directory
-      - ../build/docker-assets/otel-it-processors.nar:/opt/nifi/nifi-current/extensions/otel-it-processors.nar:ro
+      # (nar_extensions in the 2.x image; in 1.x it was extensions, which holds the stock NARs in 2.x)
+      - ../build/docker-assets/otel-it-processors.nar:/opt/nifi/nifi-current/nar_extensions/otel-it-processors.nar:ro
     depends_on:
       - alloy
       - minio

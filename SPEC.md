@@ -82,7 +82,46 @@ span processor hands out no-op tracers (spans never record), so the test gives i
 
 `compileJava` uses `options.release.set(8)` (was 25). NiFi 1.22.0 runs on Java 11 (checked in the image:
 Temurin 11.0.19), so Java 25 bytecode cannot load. Java 8 bytecode runs on Java 11 and matches NiFi 1.x's
-minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when moving to NiFi 2.12.0 (Java 21+).
+minimum. `javac` 25 prints "source value 8 is obsolete" warnings. On branch `nifi-2-12` this is release 21 instead
+(see the next section); NiFi 2.12.0 runs Java 21, not 25.
+
+## Branch `nifi-2-12`: moving to NiFi 2.12.0 (in progress, stacked on `develop`)
+
+Changes, to see what breaks (nothing fixed beyond what was needed to compile and start):
+
+- `build.gradle`: `nifi-api`, `nifi-framework-core-api`, `nifi-repository-models` and the test NAR's `nifi-api` from
+  1.22.0 to 2.12.0. `compileJava` and `compileItProcessorJava` use `release 21`: `apache/nifi:2.12.0` runs
+  BellSoft JDK 21.0.12 (class version 65).
+- `build.gradle`: new `implementation("org.apache.nifi:nifi-framework-api:2.12.0")`. `Connectable` extends
+  `Triggerable` and `ComponentAuthorizable`, which live there. In 1.22 it came in transitively. The 2.12.0
+  `nifi-framework-core-api` POM lists it without a version (managed nowhere in the parent chain), so Gradle drops it
+  and `compileJava` failed with "cannot access Triggerable / ComponentAuthorizable". Source code is unchanged.
+- `docker/compose.yml`: image `apache/nifi:2.12.0` plus the HTTP changes recorded below ("Changes needed to run NiFi
+  2.12.0 over plain HTTP"). Also new: the test NAR is mounted into `nar_extensions/`, not `extensions/`. In the 2.x
+  image the autoload directory is `./nar_extensions` (log: "Found 0 initial NARs from directory nar_extensions");
+  `./extensions` holds the stock NARs. With the 1.x path, NiFi answered 409 "ContinueTraceFromAttributes is not known".
+
+Results:
+
+- [x] `./gradlew build` passes (compile, spotless, 3 unit tests).
+- [x] Integration tests against 2.12.0: 7 of 9 pass: agent attached, extension options read, every processor of a
+  flow gets a span in one trace, ListenHTTP continues the caller's trace, `external-propagation-processors`
+  (ListFile based test) uses the ambient context, `NoOTEL` gets no span, Grafana/Tempo datasource.
+- [ ] **FAILED: `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested`** (3 min timeout). Same as the trial.
+  The 2.12.0 `GenerateFlowFile` class names the property `Custom Text`; `generate-ff-custom-text` only appears as
+  the legacy name next to the migration code, so the test's REST call sets a property that is ignored. Seen in the
+  class, not yet confirmed by running the test with the new name. Fix the test input (`Flows.java:105`).
+- [ ] **FAILED: `customProcessorMovesTheFlowFileIntoTheProducersTraceFromS3Metadata`**. After the NAR fix, the flow
+  is rejected as invalid: 2.x `FetchS3Object` has no `Access Key`/`Secret Key` properties and requires an
+  `AWS Credentials Provider Service`. The test flow (`Flows.java`, `s3` flow) needs a controller service. Never
+  reached the extension, so nothing is shown about S3 context propagation on 2.12.0.
+- [ ] **`./gradlew muzzle` fails** (task is not part of `build`; the CI never ran it). On this branch every
+  `nifi-api` version fails validation with `Missing class` for `Connectable` and `ProcessGroup` (and `CoreAttributes`
+  in most): muzzle's classpath holds only `nifi-api`, which does not contain `Connectable` or `ProcessGroup` in any
+  version (they are in the framework modules). On unchanged `develop` it also fails, but with `InvocationTargetException` and no
+  message (cause not investigated; maybe the Java 8 bytecode), so the two failures are not the same. The
+  `muzzle { pass { ... } }` block in `build.gradle` needs rethinking (it also covers 0.0.1-incubating to 2.17.0).
+- Packages and names are still `v1_22_0`. Not renamed.
 
 ## Status
 
@@ -300,8 +339,8 @@ extension built as is). Result: the agent and the extension load with no errors,
 - [ ] `external-propagation-processors` was untested at the time of the trial. It is tested on 1.22.0 now (ListS3);
   not run on 2.12.0.
 - [ ] Not tried on 2.12.0: any processor type outside the simple test flows.
-- [ ] To adopt 2.12.0 later: also restore `compileJava` to Java 25/release 25 (see "Temporary change: Java 8
-  bytecode"; 2.12.0 runs Java 21), and fix the split test input above.
+- [ ] To adopt 2.12.0 later: `compileJava` to release 21 (2.12.0 runs Java 21; done on branch `nifi-2-12`), and fix
+  the split test input above.
 
 ### Changes needed to run NiFi 2.12.0 over plain HTTP (recorded; reverted)
 
