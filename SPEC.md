@@ -220,6 +220,51 @@ First scan result (JAR `otel-nifi-extension-1.4.0-all.jar`): 0 CRITICAL, 7 HIGH,
 `jackson-core` (2 CVEs, fixed in 2.18.8/2.21.4 and later) and `jackson-databind` (5 CVEs, fixed in 2.18.8/2.21.4 and
 later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into the JAR. Not changed; see TODO.
 
+## Branch rules (GitHub rulesets)
+
+Defined in `.github/rulesets/*.json` and applied with the REST API (the files are the source of truth; GitHub does not
+read them by itself). Create: `gh api repos/bookworm-jimm/otel-nifi-extension/rulesets --method POST --input
+.github/rulesets/main.json`. Change an existing one: `... /rulesets/<id> --method PUT --input <file>` (ids: `gh api
+repos/bookworm-jimm/otel-nifi-extension/rulesets`). Rulesets are free for public repositories, also in a Free organization.
+
+| Branch | Rules | Who is exempt |
+|---|---|---|
+| `main` | Changes only through a pull request. The pull request must come from `develop` of this repository (required check `pr-source-is-develop`, reported by GitHub Actions only). Merge commits only. No force push, no delete. | nobody |
+| `develop` | Changes only through a pull request. No force push, no delete. Any member with write access can merge a pull request into it. | organization owners (always); today that is only `danielshiplett` |
+| any other branch | no rules | - |
+
+- **Only develop can merge into main.** Rulesets cannot restrict the source branch of a pull request, so
+  `.github/workflows/pr-source-check.yml` does: it fails unless the head is `develop` in this repository (a fork's branch
+  named `develop` fails too). It uses `pull_request`, not `pull_request_target`, because GitHub blocks that event by
+  default in public repositories since 2026-12-02. Limitation: with `pull_request` the workflow file comes from the pull
+  request, so a pull request that edits `pr-source-is-develop` can change its own check. This stops mistakes, not a person
+  who wants to get around it. Hardening if needed: require a review from a code owner of `.github/` on `main`, or allow
+  `pull_request_target` for this one workflow with an Actions event policy.
+- **"Except me".** A ruleset's bypass list takes roles, organization owners, teams and apps, not individual users. The
+  bypass is "organization owners", and `danielshiplett` is the only owner of `bookworm-jimm`. If another owner is added,
+  they can push to `develop` too. A team with only you in it would be the exact fix.
+- **Branches of other members.** They need the write role. The rules cannot stop a member from pushing to another member's
+  branch; any branch except `main` and `develop` is open to everyone with write access.
+- **Merge commits only on `main`.** Squash or rebase merges of `develop` into `main` would give `main` commits that
+  `develop` does not have, and the next pull request would show the old commits again. Relax it in `main.json` if you
+  prefer.
+- **Not set** (not requested): required approvals (0 now), required CI checks (`build-and-scan / ...`), code owners.
+- **Tested** with a temporary ruleset on a scratch branch with exactly the rules of `main` and no bypass, then removed: a
+  direct push was rejected (`Changes must be made through a pull request`, `Required status check "pr-source-is-develop" is
+  expected`), as were a force push and a branch delete, for an organization owner. (A first try only created a new
+  branch, which the rules do not block: they govern existing branches.) `danielshiplett`'s direct push to `develop` works
+  through the bypass. The check script was run locally for: develop, another branch, a fork's `develop`.
+
+## Releases only from main
+
+`release.yml` starts with a `check-branch` job that fails unless the run is on `refs/heads/main`; the build and the release
+need it, so a run from another branch or a tag stops before anything is built or created. Chosen in the "Use workflow
+from" box when starting the run. The script was tested locally for `main`, `develop` and a tag. **Not run on GitHub yet:**
+a `workflow_dispatch` only works for a workflow file on the default branch, so it can be started only after the file is on
+`main` (see TODO). Limitation: a person with write access could start a copy of the workflow edited on their own branch.
+The rules above do not prevent that. Hardening if needed: a `release` environment that only `main` may deploy to, with a
+required reviewer, and the release job using it.
+
 ## Environment notes
 
 - The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
@@ -232,6 +277,9 @@ later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into
   the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
   and Kafka is not part of the test stack.
 
+- [ ] After the pull request into `main` is merged: start `release.yml` from `develop` with a made-up tag (it must stop
+  in `check-branch`; the tag would not match the JAR version either, so nothing can be created), to check the
+  branch guard on GitHub.
 - [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
   repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
   code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
