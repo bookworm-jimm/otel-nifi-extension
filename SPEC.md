@@ -124,6 +124,23 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
   The entrypoint replaces its `# BEGIN otel`/`# END otel` block in `bootstrap.conf` on every start.
 - Tempo makes new traces searchable after roughly 10-30 s.
 
+## Repository
+
+- The repo uses the SHA-256 object format (`git rev-parse --show-object-format` prints `sha256`). The history was converted
+  from SHA-1 with `git fast-export | git fast-import`, because `origin`
+  (`git@github.com:bookworm-jimm/otel-nifi-extension.git`) was created as a SHA-256 repository and git cannot push SHA-1
+  history into one. All commit ids changed (`develop` `dbace8a` -> `0e763d7`, `main` `8310105` -> `befbe04`). File
+  contents, authors, dates and subjects are identical. The 9 signed upstream commits lost their signatures.
+- Remotes: `origin` (bookworm-jimm, SHA-256, the one to use), `old-origin` (danielshiplett, SHA-1, history before the
+  conversion), `source` (galbash, the upstream project, SHA-1).
+- **`source` can no longer be fetched.** It is SHA-1 and this repo is SHA-256, so `git fetch source` fails. Upstream
+  changes cannot be merged with git directly. To take one over, export its commits from a SHA-1 clone and import them
+  here the way the history was converted, then merge. The remote is kept only for its URL.
+- The `source/*` remote-tracking branches are the copies from the conversion time (`source/main` = `main` at upstream
+  commit `8310105`, now `befbe04`; `source/bugfix/MergeRecordLinks`).
+- Backups of the SHA-1 repository, outside the workspace in `~/workspace`: `otel-nifi-extension.sha1-backup.git` (mirror
+  clone) and `otel-nifi-extension.sha1-dotgit` (the original `.git` directory). Delete them when no longer needed.
+
 ## Environment notes
 
 - The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
@@ -148,6 +165,10 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
   runs) and passes alone; whether it fails depends on the random close order and on which timer thread starts
   ListenHTTP. Fix idea: keep the scopes in a list and close them in reverse order of creation (and end the spans after).
   Then check `listenHttpContinuesTheCallersTrace` in the full suite again.
+
+- [ ] Decide how to track upstream (`source`) now that it cannot be fetched: periodically export and import its new
+  commits, or treat this repo as a hard fork. Also check which GitHub features and CI systems work with a SHA-256
+  repository (not verified).
 
 ## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
 
