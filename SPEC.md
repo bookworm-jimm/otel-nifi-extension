@@ -140,6 +140,44 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
 - Backups of the SHA-1 repository, outside the workspace in `~/workspace`: `otel-nifi-extension.sha1-backup.git` (mirror
   clone) and `otel-nifi-extension.sha1-dotgit` (the original `.git` directory). Delete them when no longer needed.
 
+## CI (GitHub Actions, `.github/workflows`)
+
+Three things, kept basic:
+
+| Workflow | Starts on | Does |
+|---|---|---|
+| `build.yml` | called by the other two | Job `build`: JDK 25 (Temurin), `./gradlew build`, uploads `build/libs/otel-nifi-extension-*-all.jar` as artifact `extension-jar`. Job `scan`: Trivy on that JAR, uploads artifact `trivy-report` (`trivy-report.txt`, `trivy-report.json`) and writes the table to the job summary. |
+| `ci.yml` | push to `main` or `develop`, pull requests, manual | calls `build.yml` |
+| `release.yml` | **manual only** ("Run workflow", never automatically) | calls `build.yml`, then `gh release create` with the JAR, `trivy-report.txt` and `trivy-report.json`. Inputs: `tag` (must be `v` + the version in `build.gradle`, checked against the JAR name) and `draft` (default true). The tag is created on the commit the workflow runs on. |
+
+- **No release has been made.** Nothing runs `release.yml` except a person starting it.
+- **Trivy findings are reported, never fail the build** (`--exit-code 0`). To gate on them later: change it to
+  `--exit-code 1` in `build.yml` (decide what to do with unfixable findings first).
+- **Use `trivy rootfs`, not `trivy fs`.** Checked with Trivy v0.77.0 on the real JAR: `trivy fs` (file or directory)
+  skips JARs, prints `Supported files for scanner(s) not found` and a clean-looking empty report. `trivy rootfs` finds the 40
+  bundled Java packages. The scan step fails if the JSON has no `lang-pkgs` result, so an empty scan cannot pass as clean.
+- **Pinned to full commit SHAs** (version in a comment): `actions/checkout` v7.0.1, `actions/setup-java` v6.3.0,
+  `gradle/actions/setup-gradle` v6.5.0, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2. Trivy runs
+  from `ghcr.io/aquasecurity/trivy:0.77.0` pinned by digest. The Trivy GitHub Action is not used: its tags were hijacked in
+  March 2026 ([GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)).
+  Pins do not update themselves; check them now and then (Dependabot can update the action pins).
+- **SHA-256 repository:** `actions/checkout` needs >= 6.0.3 (fix for SHA-256 repositories, PR #2439); v7.0.1 includes it.
+  GitHub reports this repo's `hash-algorithm` as `sha256`. GitHub's SHA-256 support is a preview (announced 2026-12-03).
+- `setup-gradle` uses `cache-provider: basic` (plain `actions/cache`, free for every repository); its default "enhanced"
+  caching is free for public repositories only. It also validates the Gradle wrapper JAR.
+- **Free plan (checked in GitHub's billing docs):** public repo: standard runners are free. If the repo were private: the
+  plan includes $12/month of compute (about 2,000 Linux minutes), 500 MB artifact storage (shared with Packages) and
+  10 GB cache per repository. Releases are free. Not used here because they need a paid plan for private repos: code
+  scanning (SARIF upload) and artifact attestations.
+- Tested locally (not on GitHub): `actionlint` is clean; the `scan` step script was run against the real JAR with the
+  pinned Trivy image (0 CRITICAL, 7 HIGH; the report files and summary were produced); the guard fails on `trivy fs`
+  output; the `release` script was run with a stub `gh` (right tag -> expected `gh release create` arguments, wrong tag ->
+  error). **The workflows have not run on GitHub yet.**
+
+First scan result (JAR `otel-nifi-extension-1.4.0-all.jar`): 0 CRITICAL, 7 HIGH, all in the bundled Jackson 2.15.2:
+`jackson-core` (2 CVEs, fixed in 2.18.8/2.21.4 and later) and `jackson-databind` (5 CVEs, fixed in 2.18.8/2.21.4 and
+later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into the JAR. Not changed; see TODO.
+
 ## Environment notes
 
 - The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
@@ -165,7 +203,10 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
   ListenHTTP. Fix idea: keep the scopes in a list and close them in reverse order of creation (and end the spans after).
   Then check `listenHttpContinuesTheCallersTrace` in the full suite again.
 
-- [ ] Check which GitHub features and CI systems work with a SHA-256 repository (not verified).
+- [ ] Check which GitHub features and CI systems work with a SHA-256 repository (not verified). The CI workflows
+  have not run on GitHub yet: after the first push, check that `checkout` works and both artifacts appear.
+- [ ] The extension JAR bundles Jackson 2.15.2 (via NiFi 1.22.0 dependencies) with 7 HIGH vulnerabilities (Trivy).
+  Decide whether the JAR needs to bundle Jackson at all (NiFi provides its own at run time), or pin a fixed version.
 
 ## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
 
