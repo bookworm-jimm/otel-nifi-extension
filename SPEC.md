@@ -137,6 +137,18 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
   (`ProcessSessionSingletons.externalPropagationThreadPrefixes`). Decide which is right, then fix the code or the
   README, and add a test for the default.
 
+- [ ] **Bug in the extension: a stale context stays active on a NiFi thread** (found while running the full suite;
+  not changed, no `src/main` edits). `ProcessSpanTracker.close()` closes the flow file scopes in `ConcurrentHashMap`
+  order, not in the reverse order they were opened. When a processor creates 2 or more flow files in one session
+  (ListS3 listing 3 objects), the scopes close out of order and the thread is left with one of the flow file spans as
+  its current context. Whatever that thread starts next inherits it. Seen: after an `s3` flow run, a ListenHTTP started
+  later records its `Listen` span in the trace of one of the ListS3 spans instead of the trace of the caller's
+  `traceparent` header (live repro: POST with trace id `6999…`, `Listen` span in trace `a59e…` = a ListS3 trace).
+  Effect on the tests: `listenHttpContinuesTheCallersTrace` fails in some full `integrationTest` runs (2 of 3 recent
+  runs) and passes alone; whether it fails depends on the random close order and on which timer thread starts
+  ListenHTTP. Fix idea: keep the scopes in a list and close them in reverse order of creation (and end the spans after).
+  Then check `listenHttpContinuesTheCallersTrace` in the full suite again.
+
 ## Trial run against NiFi 2.12.0 (not adopted; compose reverted to 1.22.0)
 
 Only `docker/compose.yml` was changed for the trial (image `apache/nifi:2.12.0`, Java 21.0.12, agent 2.34.0,
