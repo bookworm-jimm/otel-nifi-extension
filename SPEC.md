@@ -71,8 +71,6 @@ minimum. `javac` 25 prints "source value 8 is obsolete" warnings. Restore when m
 - [ ] `external-propagation-processors`: the value is read, but its behavior is not tested. It only has an
   effect when a processor creates a flow file in `onTrigger` while an agent span is already current
   (e.g. a JMS/Kafka consumer); no simple standard-processor flow does that.
-- [ ] README says the default of `external-propagation-thread-prefixes` is `ListenHTTP,Consume AMPQ`; the code
-  (before and after this change) defaults to `ListenHTTP` only. Not changed, needs a decision.
 - [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
   Kafka processors, error status from `ComponentLog.error`.
 
@@ -125,3 +123,11 @@ scripts/nifi-flows list | stop | start | delete <flow|all>
 
 - The host disk was 96% full during this work. NiFi's content repository logs "waiting for archive" when the disk is
   more than about half full; it recovered each time but runs were slow at times.
+
+## TODO
+
+- [ ] Resolve the README/code mismatch for `external-propagation-thread-prefixes`. `README.md` says the default is
+  `ListenHTTP,Consume AMPQ` (note the `AMPQ` typo, probably meant `AMQP`). The code, before and after the
+  `AgentInstrumentationConfig` replacement, defaults to `ListenHTTP` only
+  (`ProcessSessionSingletons.externalPropagationThreadPrefixes`). Decide which is right, then fix the code or the
+  README, and add a test for the default.
