@@ -30,7 +30,10 @@ ext {
           opentelemetryJavaagentAlpha: "2.34.0-alpha",
 
           // Apache NiFi that the extension is built against and that docker/compose.yml runs
-          nifi                       : "2.12.0"
+          nifi                       : "2.12.0",
+
+          // Override of the Jackson version that NiFi's dependencies bring in (see "constraints" below)
+          jacksonOverride            : "2.22.3"
   ]
 
   deps = [
@@ -82,6 +85,21 @@ dependencies {
   // separate nifi-kafka-3-service-nar), so the instrumentation uses NiFi's own types and needs no Kafka client classes.
   compileOnly("org.apache.nifi:nifi-kafka-processors:${versions.nifi}")
   compileOnly("org.apache.nifi:nifi-kafka-service-api:${versions.nifi}")
+
+  constraints {
+    // TEMPORARY OVERRIDE. The NiFi 2.12.0 API artifacts bring in Jackson 2.22.2 (through nifi-site-to-site-client and
+    // nifi-expression-language, versions set by jackson-bom), and the shadow JAR bundles it. Trivy reports 4 HIGH
+    // vulnerabilities in these two packages (CVE-2026-89407, CVE-2026-89425, CVE-2026-91776, CVE-2026-91777), all fixed
+    // in 2.22.3. The extension itself does not use Jackson. REVISIT when the NiFi version is updated (versions.nifi):
+    // if that NiFi release brings in Jackson >= 2.22.3, remove these constraints and `jacksonOverride`; if it
+    // brings in an older one, check the Trivy report again first. A constraint can only raise a version, never lower it.
+    implementation("com.fasterxml.jackson.core:jackson-core:${versions.jacksonOverride}") {
+      because "CVE-2026-89407, CVE-2026-89425 in 2.22.2 (Trivy, HIGH), fixed in 2.22.3. Revisit when updating NiFi."
+    }
+    implementation("com.fasterxml.jackson.core:jackson-databind:${versions.jacksonOverride}") {
+      because "CVE-2026-91776, CVE-2026-91777 in 2.22.2 (Trivy, HIGH), fixed in 2.22.3. Revisit when updating NiFi."
+    }
+  }
 
   //Otel Java instrumentation that we use and extend during integration tests
   otel("io.opentelemetry.javaagent:opentelemetry-javaagent:${versions.opentelemetryJavaagent}")
