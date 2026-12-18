@@ -82,6 +82,91 @@ final class NiFiClient {
     return new Processor(created.get("id").asText(), name, type);
   }
 
+  /**
+   * Creates a controller service in the group, enables it and waits until it is enabled. Returns its
+   * id, to be used as the value of a processor property that references the service.
+   */
+  String createControllerService(
+      String groupId, String type, String name, Map<String, String> properties) {
+    String id =
+        call(
+                "POST",
+                "/nifi-api/process-groups/" + groupId + "/controller-services",
+                Map.of(
+                    "revision", Map.of("version", 0),
+                    "component",
+                        Map.of(
+                            "type", type,
+                            "name", name,
+                            "position", Map.of("x", 0, "y", 0),
+                            "properties", properties)))
+            .get("id")
+            .asText();
+    int version =
+        call("GET", "/nifi-api/controller-services/" + id, null)
+            .path("revision")
+            .path("version")
+            .asInt();
+    call(
+        "PUT",
+        "/nifi-api/controller-services/" + id + "/run-status",
+        Map.of("revision", Map.of("version", version), "state", "ENABLED"));
+    awaitControllerServiceState(id, "ENABLED");
+    return id;
+  }
+
+  private void awaitControllerServiceState(String id, String state) {
+    JsonNode component = null;
+    for (int i = 0; i < 100; i++) {
+      component = call("GET", "/nifi-api/controller-services/" + id, null).path("component");
+      if (component.path("state").asText().equals(state)) {
+        return;
+      }
+      sleep(200);
+    }
+    throw new IllegalStateException(
+        "Controller service '"
+            + component.path("name").asText()
+            + "' is not "
+            + state
+            + ": state "
+            + component.path("state").asText()
+            + ", validation errors "
+            + component.path("validationErrors"));
+  }
+
+  /** Disables the controller services of the group (its processors must be stopped). */
+  private void disableControllerServices(String groupId) {
+    List<String> ids = new ArrayList<>();
+    for (JsonNode service :
+        call(
+                "GET",
+                "/nifi-api/flow/process-groups/" + groupId + "/controller-services?includeAncestorGroups=false",
+                null)
+            .path("controllerServices")) {
+      ids.add(service.get("id").asText());
+    }
+    if (ids.isEmpty()) {
+      return;
+    }
+    for (int attempt = 0; ; attempt++) {
+      try {
+        call(
+            "PUT",
+            "/nifi-api/flow/process-groups/" + groupId + "/controller-services",
+            Map.of("id", groupId, "state", "DISABLED"));
+        break;
+      } catch (HttpStatusException e) {
+        // 409: a processor that uses the service is still stopping
+        if (e.status != 409 || attempt >= 40) {
+          throw e;
+        }
+        sleep(250);
+      }
+    }
+    ids.forEach(id -> awaitControllerServiceState(id, "DISABLED"));
+  }
+
   void connect(String groupId, Processor source, Processor destination, String relationship) {
     call(
         "POST",
@@ -144,9 +229,10 @@ final class NiFiClient {
         Map.of("revision", Map.of("version", version), "state", state));
   }
 
-  /** Empties the queues of the group, stops it and deletes it. */
+  /** Empties the queues of the group, stops it, disables its controller services and deletes it. */
   void deleteGroup(String groupId) {
     setGroupState(groupId, "STOPPED");
+    disableControllerServices(groupId);
     for (JsonNode connection :
         call("GET", "/nifi-api/process-groups/" + groupId + "/connections", null)
             .path("connections")) {

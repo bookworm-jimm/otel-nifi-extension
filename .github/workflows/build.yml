@@ -81,6 +81,10 @@ jobs:
           trivy "${options[@]}" --format json  --output /report/trivy-report.json /scan
           trivy "${options[@]}" --format table --output /report/trivy-report.txt  /scan
 
+          # Print the table in the job log too (the step summary and the artifact have it as well).
+          echo "Trivy: HIGH and CRITICAL vulnerabilities in $(ls dist)"
+          cat report/trivy-report.txt
+
           # Make sure Trivy really looked into the JAR. An empty result would look the same as a clean one.
           if ! jq -e '[.Results[]? | select(.Class == "lang-pkgs")] | length > 0' report/trivy-report.json > /dev/null; then
             echo "::error::Trivy found no Java packages in the JAR: the scan did not cover it."

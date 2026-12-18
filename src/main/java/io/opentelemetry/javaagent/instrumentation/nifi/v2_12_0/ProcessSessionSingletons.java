@@ -1,4 +1,4 @@
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.incubator.config.DeclarativeConfigProperties;
@@ -103,7 +103,7 @@ public final class ProcessSessionSingletons {
 
   public static void startFileHandlingSpan(ProcessSession session, FlowFile flowFile) {
     // if no external context was found, use root context since current context may be spam
-    List<Context> externalContext = ExternalContextTracker.pop(session, singletonList(getDefaultContext()));
+    List<Context> externalContext = ExternalContextTracker.pop(singletonList(getDefaultContext()));
     Optional<SpanBuilder> spanBuilderOpt = createSpanBuilder();
     if (!spanBuilderOpt.isPresent()) {
       return;

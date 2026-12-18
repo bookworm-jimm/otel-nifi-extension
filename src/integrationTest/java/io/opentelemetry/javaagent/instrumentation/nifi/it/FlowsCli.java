@@ -32,12 +32,18 @@ public final class FlowsCli {
         s3           ListS3 -> FetchS3Object -> ContinueTraceFromAttributes -> LogAttribute; `send` stores
                      N objects (with traceparent/tracestate user metadata) in the object store, then lists
                      them once
+        kafka-consume        ConsumeKafka -> LogAttribute; `send` publishes N records (each with its own
+                             traceparent/tracestate headers) to the topic "topic"
+        kafka-consume-batch  like kafka-consume, but ConsumeKafka writes the records of a poll into one flow file
+        kafka-publish        GenerateFlowFile -> PublishKafka -> LogAttribute; `send` runs the generator;
+                             read the topic "topic" to see the headers of the records
+        kafka-publish-no-otel  like kafka-publish, the PublishKafka has NoOTEL in its name (no span for it)
 
       Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`.
 
       Environment (defaults match docker/compose.yml):
         NIFI_URL=http://localhost:8080  LISTEN_HTTP_URL=http://localhost:8081
-        GRAFANA_URL=http://localhost:3000  S3_URL=http://localhost:9000
+        GRAFANA_URL=http://localhost:3000  S3_URL=http://localhost:9000  KAFKA_BOOTSTRAP=localhost:9094
       """;
 
   private FlowsCli() {}
@@ -59,7 +65,7 @@ public final class FlowsCli {
       switch (command) {
         case "list" -> {
           for (String name : Flows.NAMES) {
-            System.out.printf("%-12s %s%n", name, Flows.find(nifi, name, "").isPresent() ? "provisioned" : "-");
+            System.out.printf("%-20s %s%n", name, Flows.find(nifi, name, "").isPresent() ? "provisioned" : "-");
           }
         }
         case "provision" -> {
@@ -78,8 +84,9 @@ public final class FlowsCli {
           Flow flow = existing(nifi, flowName(args));
           int count = count(args);
           List<String> traceIds;
-          try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
-            traceIds = Flows.send(nifi, flow, count, listenHttp, objectStore);
+          try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")));
+              KafkaBroker kafka = new KafkaBroker(env("KAFKA_BOOTSTRAP", "localhost:9094"))) {
+            traceIds = Flows.send(nifi, flow, count, listenHttp, objectStore, kafka);
           }
           System.out.println("Sent " + count + " message(s) to " + flow.name());
           traceIds.forEach(id -> System.out.println("  trace id " + id));

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
 
 import com.google.auto.service.AutoService;
 import io.opentelemetry.javaagent.extension.instrumentation.InstrumentationModule;
@@ -16,25 +16,28 @@ import java.util.List;
 import static io.opentelemetry.javaagent.extension.matcher.AgentElementMatchers.hasClassesNamed;
 
 @AutoService(InstrumentationModule.class)
-public final class NiFiConnectableInstrumentationModule extends InstrumentationModule {
-  public NiFiConnectableInstrumentationModule() {
-    super("nifi");
+public final class NiFiKafkaInstrumentationModule extends InstrumentationModule {
+  public NiFiKafkaInstrumentationModule() {
+    super("nifi-kafka");
   }
 
   @Override
   public int order() {
-    return 1;
+    return 3;
   }
 
   @Override
   public ElementMatcher.Junction<ClassLoader> classLoaderMatcher() {
-    return hasClassesNamed("org.apache.nifi.connectable.Connectable");
+    return hasClassesNamed("org.apache.nifi.kafka.processors.ConsumeKafka")
+        .or(hasClassesNamed("org.apache.nifi.kafka.processors.PublishKafka"));
   }
 
   @Override
   public List<TypeInstrumentation> typeInstrumentations() {
     ArrayList<TypeInstrumentation> result = new ArrayList<>();
-    result.add(new NiFiConnectableInstrumentation());
+    result.add(new NiFiKafkaMessageConverterInstrumentation());
+    result.add(new NiFiByteRecordBundlerInstrumentation());
+    result.add(new NiFiPublishKafkaInstrumentation());
     return result;
   }
 }
