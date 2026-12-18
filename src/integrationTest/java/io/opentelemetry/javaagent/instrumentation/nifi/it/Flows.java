@@ -25,18 +25,37 @@ import java.util.concurrent.ThreadLocalRandom;
  *       use-links-processors)
  *   <li>{@code listen-http}: ListenHTTP -> LogAttribute (input arrives over HTTP)
  *   <li>{@code external}: ListFile -> LogAttribute (ListFile is configured in
- *       external-propagation-processors; it lists the one file in NiFi's extensions directory)
+ *       external-propagation-processors; it lists one file that docker/compose.yml mounts)
  *   <li>{@code s3}: ListS3 -> ContinueTraceFromAttributes -> FetchS3Object -> LogAttribute (reads
  *       from the object store of docker/compose.yml; the objects carry a traceparent and tracestate
  *       as user metadata, which the test processor continues; it is named with NoOTEL, see its
  *       documentation)
+ *   <li>{@code kafka-consume}: ConsumeKafka -> LogAttribute (one flow file per record; reads the topic
+ *       {@code topic<suffix>} of the broker of docker/compose.yml)
+ *   <li>{@code kafka-consume-batch}: like kafka-consume, but ConsumeKafka writes the records of a poll
+ *       into one flow file (Processing Strategy DEMARCATOR)
+ *   <li>{@code kafka-publish}: GenerateFlowFile -> PublishKafka -> LogAttribute (publishes to the topic
+ *       {@code topic<suffix>})
+ *   <li>{@code kafka-publish-no-otel}: like kafka-publish, but PublishKafka is named with the NoOTEL tag (no span of its
+ *       own)
  * </ul>
  *
  * Flows that start with GenerateFlowFile, ListFile or ListS3 are on demand: that processor is never
  * scheduled, {@link #send} runs it once per message. Everything after it is running.
  */
 final class Flows {
-  static final List<String> NAMES = List.of("chain", "no-otel", "split", "listen-http", "external", "s3");
+  static final List<String> NAMES =
+      List.of(
+          "chain",
+          "no-otel",
+          "split",
+          "listen-http",
+          "external",
+          "s3",
+          "kafka-consume",
+          "kafka-consume-batch",
+          "kafka-publish",
+          "kafka-publish-no-otel");
 
   /** Bucket the {@code s3} flow reads. */
   static final String S3_BUCKET = "nifi-test";
@@ -52,6 +71,9 @@ final class Flows {
   private static final String LIST_FILE = "org.apache.nifi.processors.standard.ListFile";
   private static final String LIST_S3 = "org.apache.nifi.processors.aws.s3.ListS3";
   private static final String FETCH_S3 = "org.apache.nifi.processors.aws.s3.FetchS3Object";
+  private static final String KAFKA_CONNECTION = "org.apache.nifi.kafka.service.Kafka3ConnectionService";
+  private static final String CONSUME_KAFKA = "org.apache.nifi.kafka.processors.ConsumeKafka";
+  private static final String PUBLISH_KAFKA = "org.apache.nifi.kafka.processors.PublishKafka";
   private static final String AWS_CREDENTIALS =
       "org.apache.nifi.processors.aws.credentials.provider.service.AWSCredentialsProviderControllerService";
   private static final String CONTINUE_TRACE =
@@ -65,7 +87,8 @@ final class Flows {
                   p.type().equals(GENERATE)
                       || p.type().equals(LISTEN_HTTP)
                       || p.type().equals(LIST_FILE)
-                      || p.type().equals(LIST_S3))
+                      || p.type().equals(LIST_S3)
+                      || p.type().equals(CONSUME_KAFKA))
           .findFirst()
           .orElseThrow();
     }
@@ -179,6 +202,41 @@ final class Flows {
         nifi.connect(groupId, fetch, log, "success");
         processors.addAll(List.of(list, continueTrace, fetch, log));
       }
+      case "kafka-consume", "kafka-consume-batch" -> {
+        Map<String, String> properties = new java.util.HashMap<>();
+        properties.put("Kafka Connection Service", kafkaConnection(nifi, groupId, suffix));
+        properties.put("Group ID", "group" + suffix);
+        properties.put("Topics", kafkaTopic(suffix));
+        // a topic that has records before the consumer starts is read from the first record
+        properties.put("auto.offset.reset", "earliest");
+        if (name.equals("kafka-consume-batch")) {
+          properties.put("Processing Strategy", "DEMARCATOR");
+          properties.put("Message Demarcator", "\n");
+        }
+        Processor consume =
+            nifi.createProcessor(groupId, CONSUME_KAFKA, "Consume" + suffix, properties, List.of(), "0 sec");
+        Processor log = logAttribute(nifi, groupId, "Log" + suffix);
+        nifi.connect(groupId, consume, log, "success");
+        processors.addAll(List.of(consume, log));
+      }
+      case "kafka-publish", "kafka-publish-no-otel" -> {
+        Processor generate = generator(nifi, groupId, "Generate" + suffix, Map.of());
+        Processor publish =
+            nifi.createProcessor(
+                groupId,
+                PUBLISH_KAFKA,
+                (name.equals("kafka-publish") ? "Publish" : "Publish-NoOTEL") + suffix,
+                Map.of(
+                    "Kafka Connection Service", kafkaConnection(nifi, groupId, suffix),
+                    "Topic Name", kafkaTopic(suffix),
+                    "Transactions Enabled", "false"),
+                List.of("failure"),
+                "0 sec");
+        Processor log = logAttribute(nifi, groupId, "Log" + suffix);
+        nifi.connect(groupId, generate, publish, "success");
+        nifi.connect(groupId, publish, log, "success");
+        processors.addAll(List.of(generate, publish, log));
+      }
       default -> throw new IllegalArgumentException("Unknown flow '" + name + "'. Flows: " + NAMES);
     }
     Flow flow = new Flow(name, groupName, groupId, processors);
@@ -188,6 +246,19 @@ final class Flows {
     }
     start(nifi, flow);
     return flow;
+  }
+
+  /** The topic the Kafka flows with this suffix read from or publish to. */
+  static String kafkaTopic(String suffix) {
+    return "topic" + suffix;
+  }
+
+  private static String kafkaConnection(NiFiClient nifi, String groupId, String suffix) {
+    return nifi.createControllerService(
+        groupId,
+        KAFKA_CONNECTION,
+        "Kafka" + suffix,
+        Map.of("bootstrap.servers", KafkaBroker.NIFI_BOOTSTRAP, "security.protocol", "PLAINTEXT"));
   }
 
   static Optional<Flow> find(NiFiClient nifi, String name, String suffix) {
@@ -213,14 +284,25 @@ final class Flows {
 
   /**
    * Sends {@code count} messages into the flow. Returns the trace IDs that were handed to NiFi in a
-   * {@code traceparent} header (HTTP flows) or as {@code traceparent} user metadata of the stored
-   * objects (s3 flow); for the other flows NiFi starts the trace.
+   * {@code traceparent} header (HTTP flows), as {@code traceparent} user metadata of the stored
+   * objects (s3 flow) or as {@code traceparent} header of the Kafka records (kafka-consume flows); for
+   * the other flows NiFi starts the trace.
    */
   static List<String> send(
-      NiFiClient nifi, Flow flow, int count, URI listenHttpUri, ObjectStore objectStore) {
+      NiFiClient nifi,
+      Flow flow,
+      int count,
+      URI listenHttpUri,
+      ObjectStore objectStore,
+      KafkaBroker kafka) {
     List<String> traceIds = new ArrayList<>();
     if (flow.name().equals("s3")) {
       sendObjects(nifi, flow, count, objectStore).forEach(sent -> traceIds.add(sent.traceId()));
+      return traceIds;
+    }
+    if (flow.name().startsWith("kafka-consume")) {
+      sendRecords(kafka, kafkaTopic(flow.groupName().substring(flow.name().length())), count, true)
+          .forEach(sent -> traceIds.add(sent.traceId()));
       return traceIds;
     }
     for (int i = 0; i < count; i++) {
@@ -257,6 +339,33 @@ final class Flows {
       sent.add(new SentObject(key, traceParent.traceId(), traceParent.spanId(), traceState));
     }
     runOnce(nifi, flow.entry());
+    return sent;
+  }
+
+  /** A record stored for the kafka-consume flows, with the trace context the "producer" put in its headers. */
+  record SentRecord(String traceId, String spanId, String traceState) {}
+
+  /**
+   * Publishes {@code count} records to the topic (which is created if needed). With {@code withContext}
+   * each record carries its own {@code traceparent} and {@code tracestate} headers, as if a traced producer
+   * had sent it; without, the record has no headers.
+   */
+  static List<SentRecord> sendRecords(KafkaBroker kafka, String topic, int count, boolean withContext) {
+    kafka.createTopic(topic);
+    List<SentRecord> sent = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      if (withContext) {
+        TraceParent traceParent = TraceParent.random();
+        String traceState = "producer=" + traceParent.traceId().substring(0, 8);
+        kafka.send(
+            topic,
+            "record " + i,
+            Map.of("traceparent", traceParent.header(), "tracestate", traceState));
+        sent.add(new SentRecord(traceParent.traceId(), traceParent.spanId(), traceState));
+      } else {
+        kafka.send(topic, "record " + i, Map.of());
+      }
+    }
     return sent;
   }
 
