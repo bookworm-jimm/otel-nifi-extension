@@ -77,7 +77,11 @@ dependencies {
   // module without a version in 2.x, so Gradle drops it and it must be declared here.
   implementation("org.apache.nifi:nifi-framework-api:${versions.nifi}")
   compileOnly("org.apache.nifi:nifi-repository-models:${versions.nifi}")
-  compileOnly("org.apache.kafka:kafka-clients:2.6.3")
+  // ConsumeKafka and PublishKafka (nifi-kafka-nar) and the types they exchange with the Kafka service
+  // (nifi-kafka-service-api-nar). The processors NAR bundles no Kafka client at all (kafka-clients 4.3.1 is in the
+  // separate nifi-kafka-3-service-nar), so the instrumentation uses NiFi's own types and needs no Kafka client classes.
+  compileOnly("org.apache.nifi:nifi-kafka-processors:${versions.nifi}")
+  compileOnly("org.apache.nifi:nifi-kafka-service-api:${versions.nifi}")
 
   //Otel Java instrumentation that we use and extend during integration tests
   otel("io.opentelemetry.javaagent:opentelemetry-javaagent:${versions.opentelemetryJavaagent}")
@@ -246,9 +250,8 @@ muzzle {
     extraDependency("org.apache.nifi:nifi-framework-api:${project.ext.versions.nifi}")
     // StandardProvenanceReporter and StandardProcessSession, which the instrumentation modules look for.
     extraDependency("org.apache.nifi:nifi-framework-core:${project.ext.versions.nifi}")
-    // TODO: the Kafka instrumentation targets org.apache.nifi.processors.kafka.pubsub.ConsumerLease/PublisherLease,
-    // which NiFi 2.x no longer has (ConsumeKafka/PublishKafka were rewritten). It never matches on 2.12.0, so muzzle
-    // cannot pass it. Excluded until it is ported; see SPEC.md.
-    excludeInstrumentationModule("io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0.NiFiKafkaInstrumentationModule")
+    // The Kafka instrumentation: ConsumeKafka/PublishKafka and the record types of the Kafka service API.
+    extraDependency("org.apache.nifi:nifi-kafka-processors:${project.ext.versions.nifi}")
+    extraDependency("org.apache.nifi:nifi-kafka-service-api:${project.ext.versions.nifi}")
   }
 }

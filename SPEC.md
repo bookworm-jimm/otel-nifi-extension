@@ -63,15 +63,15 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
-| `kafkaConsumeContinuesTheTraceOfTheProducerFromTheRecordHeaders` | Branch `nifi-2-12`. A record with `traceparent`/`tracestate` headers: the ConsumeKafka span is a child of the producer's span in the producer's trace (tracestate kept), no links; LogAttribute continues it. **Fails** (see "Kafka tests"). |
-| `kafkaConsumeOfRecordsFromSeveralTracesIntoOneFlowFileLinksToEachOfThem` | Three records from three traces in one poll, written to one flow file (DEMARCATOR): the ConsumeKafka span has no parent, is in none of the three traces, and links to each of the three producer contexts. **Fails.** |
+| `kafkaConsumeContinuesTheTraceOfTheProducerFromTheRecordHeaders` | Branch `nifi-2-12`. A record with `traceparent`/`tracestate` headers: the ConsumeKafka span is a child of the producer's span in the producer's trace (tracestate kept), no links; LogAttribute continues it. |
+| `kafkaConsumeOfRecordsFromSeveralTracesIntoOneFlowFileLinksToEachOfThem` | Three records from three traces in one poll, written to one flow file (DEMARCATOR with `Header Name Pattern` `app-.*`, see "Kafka"): the ConsumeKafka span has no parent, is in none of the three traces, and links to each of the three producer contexts. |
 | `kafkaConsumeOfARecordWithoutTraceContextStartsANewTrace` | Control: a record without headers gives a root ConsumeKafka span, no links. Passes without the Kafka instrumentation; shows the Kafka flow works. |
-| `kafkaPublishPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | GenerateFlowFile -> PublishKafka -> LogAttribute: the published record's `traceparent` header has the flow's trace id, and the producer span (from the header) is a descendant of the Generate span. **Passes** (see "Kafka tests"). |
-| `kafkaPublishFromAProcessorWithoutASpanStillPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | Same, PublishKafka named with `NoOTEL` (no span of its own): the record must still carry the flow's trace id and the producer span must be a child of the Generate span. **Fails.** |
+| `kafkaPublishPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | GenerateFlowFile -> PublishKafka -> LogAttribute: the published record's `traceparent` header has the flow's trace id, and the producer span (from the header) is a descendant of the Generate span. Passes with and without the Kafka instrumentation. |
+| `kafkaPublishFromAProcessorWithoutASpanStillPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | Same, PublishKafka named with `NoOTEL` (no span of its own): the record must still carry the flow's trace id and the producer span must be a child of the Generate span. |
 
-### Kafka tests (branch `nifi-2-12`, written before any fix: the failures are expected)
+### Kafka (branch `nifi-2-12`)
 
-Added with a `kafka` service in `docker/compose.yml`, a `KafkaBroker` test client, the flows `kafka-consume`,
+Test setup: a `kafka` service in `docker/compose.yml`, a `KafkaBroker` test client, the flows `kafka-consume`,
 `kafka-consume-batch`, `kafka-publish` and `kafka-publish-no-otel` in `Flows.java` (also usable with
 `scripts/nifi-flows`; `send` on a consume flow publishes records with a new `traceparent` each; the host broker address
 is `KAFKA_BOOTSTRAP`, default `localhost:9094`). NiFi 2.x components used: `Kafka3ConnectionService` (`bootstrap.servers`,
@@ -79,34 +79,56 @@ is `KAFKA_BOOTSTRAP`, default `localhost:9094`). NiFi 2.x components used: `Kafk
 `PublishKafka` (`Transactions Enabled=false`). Run only these with
 `./gradlew integrationTest --tests '*NiFiTracingIT.kafka*'` (~2 min).
 
-What the extension was written to do (1.x code, still in the tree but never matching on 2.x):
+What the instrumentation does (ported from the 1.x `ConsumerLease`/`PublisherLease` advice, which never matched on 2.x):
 
-1. Consume: `ConsumerLease` advice reads `traceparent`/`tracestate` from the record headers. One distinct valid context:
-   the flow file span is its child. Several (a poll written to one flow file): the span links to each. None: the usual
-   new trace.
-2. Publish: `PublisherLease.publish` advice makes the context in the flow file's attributes current, so the agent's Kafka
-   client instrumentation writes it into the record headers.
+1. Consume (`NiFiKafkaMessageConverterInstrumentation`, `ConsumeKafkaSingletons`): every `KafkaMessageConverter.toFlowFiles`
+   (FLOW_FILE and DEMARCATOR use `FlowFileStreamKafkaMessageConverter`) gets its record iterator wrapped. When the converter
+   takes a record, the contexts in the record's headers (`ByteRecord.getHeaders()`, NiFi's own `RecordHeader`) are added to
+   `ExternalContextTracker`; the converter then calls `session.create()`, which starts the flow file span, and that
+   span takes the contexts: one distinct context becomes the parent, several become links, none gives the usual new trace.
+2. Consume, DEMARCATOR (`NiFiByteRecordBundlerInstrumentation`): `ByteRecordBundler` merges records into one `ByteRecord`
+   that keeps only the headers of the first. The contexts of every merged record are collected on the bundle
+   (`update`/`create`) and moved to the merged record (`toByteRecord`).
+3. Publish (`NiFiPublishKafkaInstrumentation`): `PublishKafka.publishFlowFile` runs with the context of the flow file's
+   attributes current, so the agent's Kafka producer writes it into the record headers. The scope is closed when the
+   method ends. This replaces `PublisherLeaseSingletons`, which never closed its scope (the old TODO about it is gone
+   with that class).
 
-Result on NiFi 2.12.0 (first run, no instrumentation changed): 2 of 5 pass, 3 fail.
+Result: all 5 Kafka tests pass on NiFi 2.12.0 (14 of 14 integration tests, `build`, muzzle). Before the port: 2 of 5
+(the control and the publish test), see below. Things I got wrong or found on the way:
 
-- [ ] FAIL, consume with one context: the ConsumeKafka span is in a new trace (`expected trace <producer>, was <other>`).
-- [ ] FAIL, consume with three contexts: the span has no links.
-- [x] PASS, control (no headers): new root trace.
-- [x] PASS, publish: the record carries the flow's trace id already, without the Kafka instrumentation. The generic process
-  session instrumentation keeps the PublishKafka span current while the processor runs, so the agent's Kafka producer
-  span is a child of the PublishKafka span, which is a child of the Generate span. My first version of this test demanded
-  the producer span be a *child of the Generate span* (what the 1.x advice gives: the producer is a sibling of the
-  PublishKafka span). That failed, but it pinned a 1.x implementation detail, not a use case, so it now checks "same
-  trace, descendant of the Generate span".
-- [ ] FAIL, publish from a `NoOTEL` processor: no span of its own means nothing is current while it publishes, and the
-  producer starts a new trace (`topic-... publish` in a different trace id). This is the case the
-  `PublisherLease` advice exists for, and the only publish case that needs a port.
-- Also seen: the agent's own Kafka consumer instrumentation creates a `CONSUMER` span (`<topic> process`) in the
-  *producer's* trace for each record. The ConsumeKafka flow file span is not part of it. A fix could take that
-  span as the parent or keep reading the headers itself; not decided.
+- **The agent's class loader cannot see NAR classes.** A matcher such as `takesArgument(1, ByteRecord.class)` runs in the
+  agent's class loader and threw `NoClassDefFoundError`, so the whole module failed to install (`Unable to load
+  instrumentation nifi-kafka`, visible only with `-Dotel.javaagent.debug=true -Dotel.javaagent.logging=simple`: NiFi's
+  logback hides the agent's debug lines otherwise). Matchers use `named("...")`; only advice bodies (inlined into the
+  instrumented class) and helper classes may use NAR types. Muzzle does not catch this.
+- **The session in `onTrigger` is a wrapper in NiFi 2.x** (`WeakHashMapProcessSessionFactory$FactoryRetainingProcessSession`),
+  not the `StandardProcessSession` that the flow file span code runs on, so contexts stored per session were never found.
+  `ExternalContextTracker` is now keyed by thread (cleared when `toFlowFiles` returns) and has no session argument.
+- **DEMARCATOR does not merge records of different traces by default.** `BundleKey.equals` compares the topic partition,
+  the *filtered* headers and the key, and with no `Header Name Pattern` the "filtered" headers are all headers, `traceparent`
+  included. So by default each record of a different trace is its own flow file with a single parent. Records of
+  several traces only share a flow file when a `Header Name Pattern` excludes the trace headers; the batch flow sets
+  `app-.*`. My first version of that test had no pattern and the failure was blamed on the missing instrumentation
+  before I had checked that the records merged at all.
+- **Publish already worked without the port, except for a processor without a span.** The generic process session
+  instrumentation keeps the PublishKafka span current, so the producer span is a child of it. My first test demanded
+  the producer span be a child of the Generate span (what the 1.x advice gives); that pinned a 1.x detail, so the
+  test now checks "same trace, descendant of the Generate span". The advice matters for a PublishKafka named with
+  `NoOTEL`, which has no span of its own (test `...WithoutASpan...`, failed before the port, passes now).
+- The agent's own Kafka consumer instrumentation also creates a `CONSUMER` span (`<topic> process`) in the producer's
+  trace per record; the ConsumeKafka flow file span is a sibling of it, not part of it.
 - The broker logs `Group coordinator ... is unavailable` at consumer start: normal while the group coordinator loads.
-- The consume-batch test assumes one poll returns all three records (they are in the topic before the consumer
-  starts; one partition). If a poll ever returned fewer, the test would see fewer links.
+- The links test assumes one poll returns all three records (they are in the topic before the consumer starts; one
+  partition). If a poll returned fewer, it would see fewer links.
+- **Kafka client dependency:** `compileOnly kafka-clients:2.6.3` is gone. NiFi 2.12.0's processors NAR (`nifi-kafka-nar`) bundles
+  no Kafka client; `kafka-clients` 4.3.1 is bundled only in `nifi-kafka-3-service-nar`, which the instrumentation does
+  not touch. The port uses NiFi's own types (`ByteRecord`, `RecordHeader`, `BundleKey`/`BundleValue`), so the build
+  has `compileOnly nifi-kafka-processors` and `nifi-kafka-service-api` at `versions.nifi` instead, and muzzle gets
+  both as extra dependencies. Nothing in the code compiles against a Kafka client class, so there is no version to keep in
+  step with NiFi's.
+- Not covered: Processing Strategy RECORD. Its converters create the flow file before they read its records, so the
+  records' contexts arrive after the span is started and are dropped (cleared when `toFlowFiles` returns). No test.
 
 ## Unit tests (`src/test`)
 
@@ -181,21 +203,20 @@ Test failures found on the first run, and their causes (all were test setup, not
   The old `(,)` range covered 0.x and 1.x, which this code does not support. The check is not part of `build` and not
   in CI: run `./gradlew muzzle`. New NiFi releases are picked up by the range. (With the old config, unchanged
   `develop` fails muzzle with `InvocationTargetException` and no message; not investigated.)
-- [ ] **TODO: the Kafka instrumentation does nothing on NiFi 2.x.** `NiFiKafkaInstrumentationModule` and
+- [x] **The Kafka instrumentation is ported to NiFi 2.x** (see "Kafka"). It used to do nothing on 2.x; the notes below are
+  the finding that led to the port. `NiFiKafkaInstrumentationModule` and
   `NiFiConsumerLease/PublisherLeaseInstrumentation` target `org.apache.nifi.processors.kafka.pubsub.ConsumerLease`
   and `PublisherLease`. NiFi 2.12.0 has no such classes (checked in the image: the Kafka processors are
   `org.apache.nifi.kafka.processors.ConsumeKafka`/`PublishKafka` in `nifi-kafka-nar`, on a separate Kafka service).
-  So no spans or context propagation for Kafka on 2.12.0. The module is excluded from muzzle in `build.gradle`
-  (`excludeInstrumentationModule`) because it cannot pass; remove the exclusion when it is ported. Needs a new
-  design, not a rename. The existing `PublisherLeaseSingletons` scope leak (TODO above) belongs to the same code.
+  So there were no spans or context propagation for Kafka on 2.12.0. The module was excluded from muzzle in
+  `build.gradle` until the port; the exclusion is removed.
 - [x] Source change needed to compile: none. Dependency change needed: `nifi-framework-api` (see above).
 - [ ] Not tried on 2.12.0: any processor type outside the simple test flows (as on 1.22.0).
 
 ## Status
 
-- [x] Stack comes up and `./gradlew integrationTest` passes (9 tests, ~2.5 min). On branch `nifi-2-12` the suite has 14
-  tests; the 3 Kafka consume/publish tests listed as failing under "Kafka tests" make `integrationTest` red on purpose
-  until the Kafka instrumentation is ported. `build` and CI do not run it.
+- [x] Stack comes up and `./gradlew integrationTest` passes (9 tests, ~2.5 min; on branch `nifi-2-12` 14 tests including
+  5 Kafka tests, ~5 min). `build` and CI do not run it.
 - [x] The three config options are read from configuration (log line test). Behavior is tested for
   `external-propagation-thread-prefixes` and `use-links-processors`.
 - [x] `external-propagation-processors` is tested (see "external-propagation-processors" below).
@@ -381,12 +402,9 @@ required reviewer, and the release job using it.
 
 ## TODO
 
-- [ ] Kafka instrumentation does nothing on NiFi 2.x (its target classes no longer exist). Details and the muzzle
-  exclusion: section "Branch `nifi-2-12`". Only relevant once `develop` moves to 2.x.
-- [ ] `PublisherLeaseSingletons.setContext` (Kafka publisher lease, `PublishAdvice`) calls `extractedContext.makeCurrent()`
-  and drops the returned `Scope`, so the context stays current on the NiFi thread after the publish. Same kind of bug as
-  the one fixed in `ProcessSpanTracker`. Found by reading the code [INFERENCE]: not reproduced, not covered by a test,
-  and Kafka is not part of the test stack.
+- [ ] Kafka on branch `nifi-2-12`: Processing Strategy RECORD is not supported (the flow file span starts before the
+  records are read) and not tested. `develop` (NiFi 1.22) still has the old, 1.x Kafka instrumentation; it is replaced
+  only when this branch is merged.
 
 - [ ] After the pull request into `main` is merged: start `release.yml` from `develop` with a made-up tag (it must stop
   in `check-branch`; the tag would not match the JAR version either, so nothing can be created), to check the
