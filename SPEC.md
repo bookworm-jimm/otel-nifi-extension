@@ -313,7 +313,7 @@ Three things, kept basic:
 
 | Workflow | Starts on | Does |
 |---|---|---|
-| `build.yml` | called by the other two | Job `build`: JDK 25 (Temurin), `./gradlew build`, uploads `build/libs/otel-nifi-extension-*-all.jar` as artifact `extension-jar`. Job `scan`: Trivy on that JAR, uploads artifact `trivy-report` (`trivy-report.txt`, `trivy-report.json`) and writes the table to the job summary. |
+| `build.yml` | called by the other two | Job `build`: JDK 25 (Temurin), `./gradlew build`, uploads `build/libs/otel-nifi-extension-*-all.jar` as artifact `extension-jar`. Job `scan`: Trivy on that JAR, prints the table in the job log, uploads artifact `trivy-report` (`trivy-report.txt`, `trivy-report.json`) and writes the table to the job summary. |
 | `ci.yml` | push to `main` or `develop`, pull requests, manual | calls `build.yml` |
 | `release.yml` | **manual only** ("Run workflow", never automatically) | calls `build.yml`, then `gh release create` with the JAR, `trivy-report.txt` and `trivy-report.json`. Inputs: `tag` (must be `v` + the version in `build.gradle`, checked against the JAR name) and `draft` (default true). The tag is created on the commit the workflow runs on. |
 
@@ -321,8 +321,9 @@ Three things, kept basic:
 - **Trivy findings are reported, never fail the build** (`--exit-code 0`). To gate on them later: change it to
   `--exit-code 1` in `build.yml` (decide what to do with unfixable findings first).
 - **Use `trivy rootfs`, not `trivy fs`.** Checked with Trivy v0.77.0 on the real JAR: `trivy fs` (file or directory)
-  skips JARs, prints `Supported files for scanner(s) not found` and a clean-looking empty report. `trivy rootfs` finds the 40
-  bundled Java packages. The scan step fails if the JSON has no `lang-pkgs` result, so an empty scan cannot pass as clean.
+  skips JARs, prints `Supported files for scanner(s) not found` and a clean-looking empty report. `trivy rootfs` finds the
+  bundled Java packages (40 on `develop` with NiFi 1.22.0, 28 on `nifi-2-12`). The scan step fails if the JSON has no
+  `lang-pkgs` result, so an empty scan cannot pass as clean.
 - **Pinned to full commit SHAs** (version in a comment): `actions/checkout` v7.0.1, `actions/setup-java` v6.3.0,
   `gradle/actions/setup-gradle` v6.5.0, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2. Trivy runs
   from `ghcr.io/aquasecurity/trivy:0.77.0` pinned by digest. The Trivy GitHub Action is not used: its tags were hijacked in
@@ -337,18 +338,36 @@ Three things, kept basic:
   10 GB cache per repository. Releases are free. Not used here because they need a paid plan for private repos: code
   scanning (SARIF upload) and artifact attestations.
 - Tested locally (not on GitHub): `actionlint` is clean; the `scan` step script was run against the real JAR with the
-  pinned Trivy image (0 CRITICAL, 7 HIGH; the report files and summary were produced); the guard fails on `trivy fs`
+  pinned Trivy image (on `develop`: 0 CRITICAL, 7 HIGH; on `nifi-2-12`: 0 CRITICAL, 4 HIGH, and the table is printed to
+  the console; the report files and summary were produced); the guard fails on `trivy fs`
   output; the `release` script was run with a stub `gh` (right tag -> expected `gh release create` arguments, wrong tag ->
   error).
-- **First run on GitHub** (push of `3d8f668`, run 50152154430): `build` and `scan` passed. `actions/checkout`,
+- **First run on GitHub** (on `develop` with NiFi 1.22.0; push of `3d8f668`, run 50152154430): `build` and `scan` passed. `actions/checkout`,
   `setup-java`, `setup-gradle`, `upload-artifact`/`download-artifact` and the Trivy container all work on this SHA-256
   repository. The artifacts were downloaded with `gh run download` and checked: `extension-jar` is byte-identical to a local
   `./gradlew build` of the same commit; `trivy-report` lists the 40 Java packages and the same 7 HIGH CVEs (text and JSON agree).
   Not exercised yet: `release.yml` (see TODO).
 
-First scan result (JAR `otel-nifi-extension-1.4.0-all.jar`): 0 CRITICAL, 7 HIGH, all in the bundled Jackson 2.15.2:
-`jackson-core` (2 CVEs, fixed in 2.18.8/2.21.4 and later) and `jackson-databind` (5 CVEs, fixed in 2.18.8/2.21.4 and
-later). Jackson comes in through the NiFi 1.22.0 dependencies and is shaded into the JAR. Not changed; see TODO.
+**Latest scan result** (branch `nifi-2-12`, NiFi 2.12.0; JAR `otel-nifi-extension-1.4.0-all.jar`, 28 Java packages; Trivy
+0.77.0; the `scan` step run locally on the JAR of `b6769f7` on 2026-12-18): **0 CRITICAL, 4 HIGH**, all in the bundled
+Jackson 2.22.2:
+
+| Package | CVE | Fixed in |
+|---|---|---|
+| `jackson-core` | CVE-2026-89407 | 2.18.11, 2.21.7, 2.22.3 |
+| `jackson-core` | CVE-2026-89425 | 2.18.11, 2.21.7, 2.22.3 |
+| `jackson-databind` | CVE-2026-91776 | 2.18.11, 2.21.7, 2.22.3 |
+| `jackson-databind` | CVE-2026-91777 | 2.18.11, 2.21.7, 2.22.3 |
+
+Where Jackson comes from: `nifi-framework-core-api` 2.12.0 -> `nifi-site-to-site-client` (`jackson-core`,
+`jackson-databind`) and `nifi-expression-language` (`jackson-databind`), with the version set by `jackson-bom` 2.22.2.
+The shadow JAR bundles it (about 1,170 Jackson classes). Nothing in `src/main` uses Jackson. Not changed; see TODO.
+
+History: on `develop` (NiFi 1.22.0) the same scan found 0 CRITICAL and 7 HIGH in Jackson 2.15.2 (2 in `jackson-core`,
+5 in `jackson-databind`) and 40 Java packages. The move to NiFi 2.12.0 changed the Jackson version and the findings.
+The count depends on Trivy's vulnerability database on the day, so it can change without a code change: the job log, the
+job summary and the `trivy-report` artifact of the latest run are the current truth. **Re-run and update this section
+when `nifi-2-12` is merged.**
 
 ## Branch rules (GitHub rulesets)
 
@@ -412,8 +431,10 @@ required reviewer, and the release job using it.
 - [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
   repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
   code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
-- [ ] The extension JAR bundles Jackson 2.15.2 (via NiFi 1.22.0 dependencies) with 7 HIGH vulnerabilities (Trivy).
-  Decide whether the JAR needs to bundle Jackson at all (NiFi provides its own at run time), or pin a fixed version.
+- [ ] The extension JAR bundles Jackson 2.22.2 (via the NiFi 2.12.0 dependencies, see "Latest scan result") with 4 HIGH
+  vulnerabilities (Trivy, 2026-12-18), fixed in 2.22.3, 2.21.7 and 2.18.11. 2.22.3 is on Maven Central (Jackson's
+  latest release is 2.23.1). The extension does not use Jackson itself, so decide whether the JAR needs to bundle it at
+  all (NiFi provides its own at run time), or pin 2.22.3. (On `develop`, with NiFi 1.22.0: Jackson 2.15.2, 7 HIGH.)
 
 ## Trial run against NiFi 2.12.0 (history: not adopted on `develop`; adopted on branch `nifi-2-12`)
 
