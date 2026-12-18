@@ -153,6 +153,8 @@ dependencies {
   integrationTestImplementation("org.testcontainers:testcontainers:2.0.5")
   integrationTestImplementation("org.assertj:assertj-core:3.27.7")
   integrationTestImplementation("org.awaitility:awaitility:4.4.0")
+  // Producer, consumer and admin client for the Kafka broker of docker/compose.yml (the same version as the broker)
+  integrationTestImplementation("org.apache.kafka:kafka-clients:4.4.0")
   integrationTestImplementation("software.amazon.awssdk:s3:2.61.2")
   integrationTestImplementation("software.amazon.awssdk:url-connection-client:2.61.2")
   integrationTestImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
