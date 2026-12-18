@@ -103,7 +103,7 @@ public final class ProcessSessionSingletons {
 
   public static void startFileHandlingSpan(ProcessSession session, FlowFile flowFile) {
     // if no external context was found, use root context since current context may be spam
-    List<Context> externalContext = ExternalContextTracker.pop(session, singletonList(getDefaultContext()));
+    List<Context> externalContext = ExternalContextTracker.pop(singletonList(getDefaultContext()));
     Optional<SpanBuilder> spanBuilderOpt = createSpanBuilder();
     if (!spanBuilderOpt.isPresent()) {
       return;

@@ -349,8 +349,10 @@ class NiFiTracingIT {
 
   /**
    * Kafka, consuming, several producers: three records from three different traces are written into one flow file
-   * (Processing Strategy DEMARCATOR). A span cannot have three parents, so it starts a trace of its own and links to
-   * the context of each record.
+   * (Processing Strategy DEMARCATOR, with a Header Name Pattern that does not match the trace headers: NiFi merges
+   * records unless their headers that match the pattern differ, and with no pattern every header counts, so the
+   * records of different traces would stay in separate flow files). A span cannot have three parents, so it starts a
+   * trace of its own and links to the context of each record.
    */
   @Test
   void kafkaConsumeOfRecordsFromSeveralTracesIntoOneFlowFileLinksToEachOfThem() {

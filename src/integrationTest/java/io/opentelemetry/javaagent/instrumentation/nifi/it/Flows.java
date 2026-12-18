@@ -33,7 +33,8 @@ import java.util.concurrent.ThreadLocalRandom;
  *   <li>{@code kafka-consume}: ConsumeKafka -> LogAttribute (one flow file per record; reads the topic
  *       {@code topic<suffix>} of the broker of docker/compose.yml)
  *   <li>{@code kafka-consume-batch}: like kafka-consume, but ConsumeKafka writes the records of a poll
- *       into one flow file (Processing Strategy DEMARCATOR)
+ *       into one flow file (Processing Strategy DEMARCATOR, Header Name Pattern {@code app-.*}: records
+ *       are merged unless the headers that match the pattern differ, and traceparent does not match)
  *   <li>{@code kafka-publish}: GenerateFlowFile -> PublishKafka -> LogAttribute (publishes to the topic
  *       {@code topic<suffix>})
  *   <li>{@code kafka-publish-no-otel}: like kafka-publish, but PublishKafka is named with the NoOTEL tag (no span of its
@@ -212,6 +213,10 @@ final class Flows {
         if (name.equals("kafka-consume-batch")) {
           properties.put("Processing Strategy", "DEMARCATOR");
           properties.put("Message Demarcator", "\n");
+          // Without a Header Name Pattern every header (traceparent too) is part of the key that decides which records
+          // are merged, so records from different traces never share a flow file. With a pattern only the headers that
+          // match it count: the records below have none, so they merge although their trace headers differ.
+          properties.put("Header Name Pattern", "app-.*");
         }
         Processor consume =
             nifi.createProcessor(groupId, CONSUME_KAFKA, "Consume" + suffix, properties, List.of(), "0 sec");

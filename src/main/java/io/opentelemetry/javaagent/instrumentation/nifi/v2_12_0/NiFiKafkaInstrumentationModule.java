@@ -28,15 +28,16 @@ public final class NiFiKafkaInstrumentationModule extends InstrumentationModule 
 
   @Override
   public ElementMatcher.Junction<ClassLoader> classLoaderMatcher() {
-    return hasClassesNamed("org.apache.nifi.processors.kafka.pubsub.ConsumerLease")
-        .or(hasClassesNamed("org.apache.nifi.processors.kafka.pubsub.PublisherLease"));
+    return hasClassesNamed("org.apache.nifi.kafka.processors.ConsumeKafka")
+        .or(hasClassesNamed("org.apache.nifi.kafka.processors.PublishKafka"));
   }
 
   @Override
   public List<TypeInstrumentation> typeInstrumentations() {
     ArrayList<TypeInstrumentation> result = new ArrayList<>();
-    result.add(new NiFiConsumerLeaseInstrumentation());
-    result.add(new NiFiPublisherLeaseInstrumentation());
+    result.add(new NiFiKafkaMessageConverterInstrumentation());
+    result.add(new NiFiByteRecordBundlerInstrumentation());
+    result.add(new NiFiPublishKafkaInstrumentation());
     return result;
   }
 }
