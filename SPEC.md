@@ -338,8 +338,8 @@ Three things, kept basic:
   10 GB cache per repository. Releases are free. Not used here because they need a paid plan for private repos: code
   scanning (SARIF upload) and artifact attestations.
 - Tested locally (not on GitHub): `actionlint` is clean; the `scan` step script was run against the real JAR with the
-  pinned Trivy image (on `develop`: 0 CRITICAL, 7 HIGH; on `nifi-2-12`: 0 CRITICAL, 4 HIGH, and the table is printed to
-  the console; the report files and summary were produced); the guard fails on `trivy fs`
+  pinned Trivy image (on `develop`: 0 CRITICAL, 7 HIGH; on `nifi-2-12`: 4 HIGH before the Jackson override, 0 after it;
+  the table is printed to the console; the report files and summary were produced); the guard fails on `trivy fs`
   output; the `release` script was run with a stub `gh` (right tag -> expected `gh release create` arguments, wrong tag ->
   error).
 - **First run on GitHub** (on `develop` with NiFi 1.22.0; push of `3d8f668`, run 50152154430): `build` and `scan` passed. `actions/checkout`,
@@ -349,8 +349,10 @@ Three things, kept basic:
   Not exercised yet: `release.yml` (see TODO).
 
 **Latest scan result** (branch `nifi-2-12`, NiFi 2.12.0; JAR `otel-nifi-extension-1.4.0-all.jar`, 28 Java packages; Trivy
-0.77.0; the `scan` step run locally on the JAR of `b6769f7` on 2026-12-18): **0 CRITICAL, 4 HIGH**, all in the bundled
-Jackson 2.22.2:
+0.77.0; the `scan` step run locally on 2026-12-18 after the Jackson override below): **0 CRITICAL, 0 HIGH**. Trivy saw
+`jackson-core` 2.22.3, `jackson-databind` 2.22.3 and `jackson-annotations` 2.22 in the JAR.
+
+**Jackson override (temporary).** Before it, the same scan found **0 CRITICAL, 4 HIGH**, all in the bundled Jackson 2.22.2:
 
 | Package | CVE | Fixed in |
 |---|---|---|
@@ -361,7 +363,12 @@ Jackson 2.22.2:
 
 Where Jackson comes from: `nifi-framework-core-api` 2.12.0 -> `nifi-site-to-site-client` (`jackson-core`,
 `jackson-databind`) and `nifi-expression-language` (`jackson-databind`), with the version set by `jackson-bom` 2.22.2.
-The shadow JAR bundles it (about 1,170 Jackson classes). Nothing in `src/main` uses Jackson. Not changed; see TODO.
+The shadow JAR bundles it (about 1,170 Jackson classes). Nothing in `src/main` uses Jackson. `build.gradle` now has
+`constraints` that raise `jackson-core` and `jackson-databind` to 2.22.3 (`versions.jacksonOverride`; Gradle shows the
+reason with `dependencyInsight --dependency jackson-core --configuration runtimeClasspath`). A constraint can only raise a
+version, never lower it. **Revisit the override when `versions.nifi` is updated:** if the new NiFi brings in Jackson
+>= 2.22.3, remove the constraints and `jacksonOverride`; if it brings in an older one, scan first and keep or adjust
+the override. `jackson-annotations` is not overridden (not reported; 2.22 is its version for 2.22.x).
 
 History: on `develop` (NiFi 1.22.0) the same scan found 0 CRITICAL and 7 HIGH in Jackson 2.15.2 (2 in `jackson-core`,
 5 in `jackson-databind`) and 40 Java packages. The move to NiFi 2.12.0 changed the Jackson version and the findings.
@@ -431,10 +438,10 @@ required reviewer, and the release job using it.
 - [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
   repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
   code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
-- [ ] The extension JAR bundles Jackson 2.22.2 (via the NiFi 2.12.0 dependencies, see "Latest scan result") with 4 HIGH
-  vulnerabilities (Trivy, 2026-12-18), fixed in 2.22.3, 2.21.7 and 2.18.11. 2.22.3 is on Maven Central (Jackson's
-  latest release is 2.23.1). The extension does not use Jackson itself, so decide whether the JAR needs to bundle it at
-  all (NiFi provides its own at run time), or pin 2.22.3. (On `develop`, with NiFi 1.22.0: Jackson 2.15.2, 7 HIGH.)
+- [ ] Jackson override (see "Latest scan result"): `build.gradle` forces `jackson-core` and `jackson-databind` to 2.22.3
+  because the NiFi 2.12.0 dependencies bring in 2.22.2 with 4 HIGH vulnerabilities. Revisit it when the NiFi version is
+  updated. Open question: the extension does not use Jackson itself, so the JAR may not need to bundle it at all (NiFi
+  provides its own at run time); not tried. (On `develop`, with NiFi 1.22.0: Jackson 2.15.2, 7 HIGH, not overridden.)
 
 ## Trial run against NiFi 2.12.0 (history: not adopted on `develop`; adopted on branch `nifi-2-12`)
 
