@@ -42,7 +42,8 @@ import java.util.concurrent.ThreadLocalRandom;
  * </ul>
  *
  * Flows that start with GenerateFlowFile, ListFile or ListS3 are on demand: that processor is never
- * scheduled, {@link #send} runs it once per message. Everything after it is running.
+ * scheduled, {@link #send} runs it once per message. Everything after it is running. The exception is the
+ * {@code byte-budget} flow, whose ListS3 runs continuously and lists the files that {@link #send} stores.
  */
 final class Flows {
   static final List<String> NAMES =
@@ -157,6 +158,15 @@ final class Flows {
   }
 
   private Flows() {}
+
+  /**
+   * The {@code byte-budget} flow. Its ListS3 starts at once and lists its bucket every second, and ListS3 fails
+   * while the bucket is missing, so the bucket is created first.
+   */
+  static Flow provisionByteBudget(NiFiClient nifi, String suffix, ObjectStore objectStore) {
+    objectStore.createBucket(byteBudgetBucket("byte-budget" + suffix));
+    return provision(nifi, "byte-budget", suffix);
+  }
 
   static Flow provision(NiFiClient nifi, String name, String suffix) {
     String rootId = nifi.rootGroupId();
@@ -317,6 +327,9 @@ final class Flows {
    * #BYTE_BUDGET_REDIS_DATABASE}; its limits and the multiplier are parameters of a parameter context named after
    * the group.
    *
+   * ListS3 runs continuously (every second) and lists the files that {@link #send} stores in the bucket. On the
+   * canvas the main path runs left to right in the top row and the failure and side paths go down:
+   *
    * <pre>
    * ListS3 -> Acquire(file) -> FetchS3Object -> Handoff -> SplitAvro
    *   FetchS3Object failure -> Release(file) -> DeadLetter
@@ -385,7 +398,7 @@ final class Flows {
             "Use Path Style Access", "true");
     Map<String, String> service = Map.of("Byte Budget Service", budget);
 
-    Processor list = nifi.createProcessor(groupId, LIST_S3, "ListS3" + suffix, s3, List.of(), "0 sec");
+    Processor list = nifi.createProcessor(groupId, LIST_S3, "ListS3" + suffix, s3, List.of(), "1 sec");
     Processor acquire =
         nifi.createProcessor(
             groupId, ACQUIRE_BUDGET, "Acquire-file" + suffix, service, List.of("failure"), "0 sec");
@@ -505,6 +518,27 @@ final class Flows {
     nifi.connect(groupId, putOut, releaseOk, List.of("success"), plain);
     nifi.connect(groupId, putOut, releaseFailed, List.of("failure"), noBackPressure);
     nifi.connect(groupId, releaseFailed, deadLetter, List.of("success"), noBackPressure);
+
+    // main path in the top row, left to right; what leaves it because of a failure goes down
+    place(nifi, list, 0, 0);
+    place(nifi, acquire, 1, 0);
+    place(nifi, fetch, 2, 0);
+    place(nifi, handoff, 3, 0);
+    place(nifi, split, 4, 0);
+    place(nifi, throttle, 5, 0);
+    place(nifi, nameRecord, 6, 0);
+    place(nifi, convertToJson, 7, 0);
+    place(nifi, multiply, 8, 0);
+    place(nifi, simulatedWrite, 9, 0);
+    place(nifi, putOut, 10, 0);
+    place(nifi, releaseOk, 11, 0);
+    // failures: fetch, split, and the record steps (convert, multiply, write) each release and go down
+    place(nifi, releaseFile, 2, 1);
+    place(nifi, releaseBatchFailed, 4, 1);
+    place(nifi, zeroRecords, 5, 1);
+    place(nifi, releaseBatchZero, 6, 1);
+    place(nifi, releaseFailed, 8.5, 1);
+    place(nifi, deadLetter, 5.5, 2);
     return List.of(
         list,
         acquire,
@@ -524,6 +558,19 @@ final class Flows {
         releaseOk,
         releaseFailed,
         deadLetter);
+  }
+
+  /**
+   * Canvas distance between columns and rows of the byte-budget flow. A processor is 352 x 128 pixels and the
+   * label of a connection (relationship, queue) is about 240 pixels wide, so the columns are far enough apart
+   * that the labels of the connections in the top row do not cover the processors.
+   */
+  private static final int COLUMN_WIDTH = 620;
+
+  private static final int ROW_HEIGHT = 260;
+
+  private static void place(NiFiClient nifi, Processor processor, double column, int row) {
+    nifi.setProcessorPosition(processor.id(), column * COLUMN_WIDTH, row * ROW_HEIGHT);
   }
 
   private static Processor release(
@@ -564,12 +611,20 @@ final class Flows {
   /** Starts everything except the generator/lister, which only runs when data is sent. */
   static void start(NiFiClient nifi, Flow flow) {
     for (Processor processor : flow.processors()) {
-      if (!processor.type().equals(GENERATE)
-          && !processor.type().equals(LIST_FILE)
-          && !processor.type().equals(LIST_S3)) {
+      if (!runsOnDemand(flow, processor)) {
         nifi.setProcessorState(processor.id(), "RUNNING");
       }
     }
+  }
+
+  /** The entry processors that {@link #send} runs once per message; the byte-budget flow's ListS3 is not one. */
+  private static boolean runsOnDemand(Flow flow, Processor processor) {
+    if (flow.name().equals("byte-budget")) {
+      return false;
+    }
+    return processor.type().equals(GENERATE)
+        || processor.type().equals(LIST_FILE)
+        || processor.type().equals(LIST_S3);
   }
 
   static void stop(NiFiClient nifi, Flow flow) {
@@ -591,7 +646,7 @@ final class Flows {
       KafkaBroker kafka) {
     List<String> traceIds = new ArrayList<>();
     if (flow.name().equals("byte-budget")) {
-      sendBudgetFiles(nifi, flow, count, objectStore);
+      sendBudgetFiles(flow, count, objectStore);
       return traceIds;
     }
     if (flow.name().equals("s3")) {
@@ -614,26 +669,22 @@ final class Flows {
   }
 
   /**
-   * Stores {@code count} Avro files, an empty one and a corrupt one in the bucket of the byte-budget flow,
-   * then runs ListS3 once to pick them up.
+   * Stores {@code count} Avro files, an empty one and a corrupt one in the bucket of the byte-budget flow;
+   * its ListS3 picks them up.
    */
-  static List<ByteBudgetData.Sample> sendBudgetFiles(
-      NiFiClient nifi, Flow flow, int count, ObjectStore objectStore) {
+  static List<ByteBudgetData.Sample> sendBudgetFiles(Flow flow, int count, ObjectStore objectStore) {
     List<ByteBudgetData.Sample> samples =
         ByteBudgetData.samples(count, HexFormat.of().formatHex(randomBytes(4)));
-    sendBudgetFiles(nifi, flow, samples, objectStore);
+    sendBudgetFiles(flow, samples, objectStore);
     return samples;
   }
 
-  /** Stores these files in the bucket of the byte-budget flow, then runs ListS3 once to pick them up. */
-  static void sendBudgetFiles(
-      NiFiClient nifi, Flow flow, List<ByteBudgetData.Sample> samples, ObjectStore objectStore) {
+  /** Stores these files in the bucket of the byte-budget flow; its ListS3 picks them up. */
+  static void sendBudgetFiles(Flow flow, List<ByteBudgetData.Sample> samples, ObjectStore objectStore) {
     String bucket = byteBudgetBucket(flow.groupName());
-    objectStore.createBucket(bucket);
     for (ByteBudgetData.Sample sample : samples) {
       objectStore.putBytes(bucket, sample.key(), sample.content());
     }
-    runOnce(nifi, flow.entry());
   }
 
   /** An object stored for the s3 flow, with the trace context the "producer" put in its metadata. */

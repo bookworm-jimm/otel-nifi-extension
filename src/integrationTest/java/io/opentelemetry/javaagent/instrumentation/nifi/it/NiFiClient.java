@@ -366,6 +366,18 @@ final class NiFiClient {
     return errors;
   }
 
+  /** Moves the processor on the canvas (x to the right, y down, in pixels). */
+  void setProcessorPosition(String processorId, double x, double y) {
+    int version =
+        call("GET", "/nifi-api/processors/" + processorId, null).path("revision").path("version").asInt();
+    call(
+        "PUT",
+        "/nifi-api/processors/" + processorId,
+        Map.of(
+            "revision", Map.of("version", version),
+            "component", Map.of("id", processorId, "position", Map.of("x", x, "y", y))));
+  }
+
   /** State is RUNNING, STOPPED or RUN_ONCE. RUN_ONCE fails with 409 while the processor is busy. */
   void setProcessorState(String processorId, String state) {
     int version =

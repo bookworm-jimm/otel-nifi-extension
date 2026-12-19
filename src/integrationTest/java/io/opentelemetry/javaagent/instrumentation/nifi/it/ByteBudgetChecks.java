@@ -302,12 +302,12 @@ final class ByteBudgetChecks {
   private Run execute(
       String label, List<Sample> samples, Map<String, String> parameters, java.util.function.Consumer<Flow> during) {
     String suffix = "-" + label + "-" + UUID.randomUUID().toString().substring(0, 4);
-    Flow flow = Flows.provision(nifi, "byte-budget", suffix);
+    Flow flow = Flows.provisionByteBudget(nifi, suffix, objectStore);
     try (Sampler sampler = new Sampler(redisHost, redisPort)) {
       if (!parameters.isEmpty()) {
         nifi.updateParameters(nifi.parameterContextId(flow.groupName()), parameters);
       }
-      Flows.sendBudgetFiles(nifi, flow, samples, objectStore);
+      Flows.sendBudgetFiles(flow, samples, objectStore);
       during.accept(flow);
 
       long writes = 0;
