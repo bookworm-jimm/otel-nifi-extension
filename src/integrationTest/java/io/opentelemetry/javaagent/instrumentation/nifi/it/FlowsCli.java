@@ -18,6 +18,12 @@ public final class FlowsCli {
         list                   show the flows and whether they exist in NiFi
         provision <flow|all>   create the flow and start it
         send <flow> [-n N]     send N messages (default 1) into the flow
+        generate byte-budget [--duration 1h] [--rate 12] [--records 200,300,400] [--odd-every 25]
+                               keep sending Avro files to the byte-budget flow, for a demo: one file every
+                               60/rate seconds until the duration is over (90s, 30m, 2h, 1h30m) or Ctrl-C.
+                               --rate is files per minute, --records the record counts the files get in turn
+                               (about 1 KB per record), --odd-every makes every Nth file empty or corrupt
+                               in turn (0: never). Prints the progress and the bytes in flight every 30 s.
         start <flow>           start the flow's processors again (after stop)
         stop <flow>            stop the flow
         delete <flow|all>      stop the flow, drop its queued data and remove it
@@ -98,6 +104,27 @@ public final class FlowsCli {
           }
           System.out.println("Sent " + count + " message(s) to " + flow.name());
           traceIds.forEach(id -> System.out.println("  trace id " + id));
+        }
+        case "generate" -> {
+          if (!flowName(args).equals("byte-budget")) {
+            throw new IllegalArgumentException("generate works for the byte-budget flow only");
+          }
+          Flow flow = existing(nifi, "byte-budget");
+          ByteBudgetLoad.Settings settings =
+              new ByteBudgetLoad.Settings(
+                  ByteBudgetLoad.parseDuration(option(args, "--duration", "1h")),
+                  number(option(args, "--rate", "12"), "--rate"),
+                  ByteBudgetLoad.parseRecords(option(args, "--records", "200,300,400")),
+                  (int) number(option(args, "--odd-every", "25"), "--odd-every"));
+          try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
+            new ByteBudgetLoad(
+                    nifi,
+                    flow,
+                    objectStore,
+                    env("REDIS_HOST", "localhost"),
+                    Integer.parseInt(env("REDIS_PORT", "6379")))
+                .run(settings);
+          }
         }
         case "verify" -> {
           String what = args.length > 1 ? args[1] : "all";
@@ -261,6 +288,27 @@ public final class FlowsCli {
   private static List<String> flowNames(String[] args) {
     String name = flowName(args);
     return name.equals("all") ? Flows.NAMES : List.of(name);
+  }
+
+  /** The value after {@code name} among the arguments after the flow name, or the default. */
+  private static String option(String[] args, String name, String defaultValue) {
+    for (int i = 2; i < args.length; i++) {
+      if (args[i].equals(name)) {
+        if (i + 1 >= args.length) {
+          throw new IllegalArgumentException(name + " needs a value");
+        }
+        return args[i + 1];
+      }
+    }
+    return defaultValue;
+  }
+
+  private static double number(String text, String name) {
+    try {
+      return Double.parseDouble(text);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(name + " needs a number, not '" + text + "'");
+    }
   }
 
   private static int count(String[] args) {
