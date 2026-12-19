@@ -28,10 +28,13 @@ flowchart TD
   S -->|original| Z{fragment.count = 0?}
   Z -->|yes| R2
   Z -->|no| T[auto-terminate]
-  S -->|split| P[per-record processing]
-  P --> W[write to external system]
+  S -->|split| P[Throttle, NameRecord]
+  P --> CV[ConvertRecord: Avro to JSON]
+  CV --> JT[JoltTransformJSON: add multiplied_number]
+  JT --> W[write to external system]
   W -->|success| R3[ReleaseByteBudget: record]
-  P -->|any failure path| R3
+  CV -->|failure| R3
+  JT -->|failure| R3
   W -->|failure| R3
   R3 --> DL2[end / dead letter]
 ```
@@ -40,7 +43,7 @@ flowchart TD
 2. **FetchS3.** Only admitted files are fetched.
 3. **Handoff** (`HandoffByteBudget`). One Redis script checks the record budget. If it has room, in the same step it releases the file charge and charges `ceil(file bytes x multiplier)` to the record budget, as one batch for the file. If it has no room, nothing changes, and the file stays charged to the file budget and waits.
 4. **SplitAvro.** Children inherit the file's `budget.*` attributes and get `fragment.count`.
-5. **Per-record processing and the write.**
+5. **Per-record processing and the write.** In the test flow (`byte-budget` in `Flows.java`): `ConvertRecord` (`AvroReader` to `JsonRecordSetWriter`) converts each record to JSON, then `JoltTransformJSON` (Modify - Overwrite) adds `multiplied_number`, the record's `number_to_multiply` times 7. Both send failures to `ReleaseByteBudget(record)`. The record bytes are released only after these steps and the write.
 6. **Release** (`ReleaseByteBudget`). Each record returns `ceil(total / fragment.count)` bytes to the record budget. The credit is capped at what the batch still holds.
 
 ## Components

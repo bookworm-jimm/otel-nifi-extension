@@ -2,6 +2,8 @@ package io.opentelemetry.javaagent.instrumentation.nifi.it;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.opentelemetry.javaagent.instrumentation.nifi.it.ByteBudgetData.Kind;
 import io.opentelemetry.javaagent.instrumentation.nifi.it.ByteBudgetData.Sample;
 import io.opentelemetry.javaagent.instrumentation.nifi.it.Flows.Flow;
@@ -10,6 +12,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import redis.clients.jedis.Jedis;
@@ -24,6 +28,8 @@ import redis.clients.jedis.Jedis;
  *       while they still had room, and they do fill up (the gates hold files back)
  *   <li>every record, failed or not, ends in the output or the dead letter directory, and the
  *       corrupt file in the dead letter directory; the empty file produces nothing
+ *   <li>the records that are written are JSON with {@code multiplied_number}, {@code number_to_multiply}
+ *       times {@link Flows#BYTE_BUDGET_MULTIPLY_BY}
  *   <li>when the flow is idle both budgets are back to zero with no lease or batch left
  *   <li>a changed parameter (limit, multiplier) applies after NiFi restarts the components, without
  *       losing work
@@ -48,25 +54,60 @@ final class ByteBudgetChecks {
     void start();
   }
 
+  /** Reads and clears the files the flow writes in the NiFi container. */
+  interface OutputFiles {
+    /** Deletes the files in this directory of the NiFi container. */
+    void clear(String directory);
+
+    /** The content of each file in this directory of the NiFi container, by file name. */
+    Map<String, String> read(String directory);
+  }
+
+  /** Shell commands that print each file of the current directory as its name, a tab, its content and a newline. */
+  static final String PRINT_FILES =
+      "for f in *; do [ -f \"$f\" ] || continue; printf '%s\\t' \"$f\"; cat \"$f\"; echo; done";
+
+  /** The files {@link #PRINT_FILES} printed, by file name. */
+  static Map<String, String> parseFiles(String printed) {
+    Map<String, String> files = new LinkedHashMap<>();
+    for (String line : printed.split("\n")) {
+      int tab = line.indexOf('\t');
+      if (tab > 0) {
+        files.put(line.substring(0, tab), line.substring(tab + 1));
+      }
+    }
+    return files;
+  }
+
+  private static final ObjectMapper JSON = new ObjectMapper();
+
   private final NiFiClient nifi;
   private final ObjectStore objectStore;
   private final String redisHost;
   private final int redisPort;
   private final RedisControl redisControl;
+  private final OutputFiles outputFiles;
 
   ByteBudgetChecks(
-      NiFiClient nifi, ObjectStore objectStore, String redisHost, int redisPort, RedisControl redisControl) {
+      NiFiClient nifi,
+      ObjectStore objectStore,
+      String redisHost,
+      int redisPort,
+      RedisControl redisControl,
+      OutputFiles outputFiles) {
     this.nifi = nifi;
     this.objectStore = objectStore;
     this.redisHost = redisHost;
     this.redisPort = redisPort;
     this.redisControl = redisControl;
+    this.outputFiles = outputFiles;
   }
 
   /** The scenarios by name, to run one after the other. */
   Map<String, Runnable> scenarios() {
     Map<String, Runnable> scenarios = new LinkedHashMap<>();
     scenarios.put("budgets hold files back and everything is released", scenario(this::budgetsHoldFilesBackAndEverythingIsReleased));
+    scenarios.put("records are converted to JSON and multiplied before they are released", scenario(this::recordsAreConvertedAndMultiplied));
     scenarios.put("a file larger than the limit runs and is released", scenario(this::oversizedFileRunsAndIsReleased));
     scenarios.put("a changed limit parameter applies and no work is lost", scenario(this::changedLimitApplies));
     scenarios.put("a changed multiplier parameter scales the charge", scenario(this::changedMultiplierScalesTheCharge));
@@ -97,6 +138,51 @@ final class ByteBudgetChecks {
     // 8 files of 200 to 400 KB do not fit into 1 MB at once
     assertThat(run.peaks.batches()).as("files in the record budget at once").isLessThan(8);
     run.assertCompleteAndReleased(samples);
+  }
+
+  private void recordsAreConvertedAndMultiplied() {
+    Sample file = ByteBudgetData.normal("json-" + batch() + ".avro", 300, 5);
+    List<Sample> samples = List.of(file);
+    outputFiles.clear(Flows.BYTE_BUDGET_OUT_DIR);
+    Run run = execute("json", samples, Map.of(), () -> {});
+
+    run.assertCompleteAndReleased(samples);
+    // every record went through both steps, the failing ones too (they fail in the write step after them)
+    assertThat(nifi.flowFilesIn(run.flow.groupId(), "ConvertToJson" + run.suffix)).as("converted").isEqualTo(file.records());
+    assertThat(nifi.flowFilesIn(run.flow.groupId(), "Multiply" + run.suffix)).as("multiplied").isEqualTo(file.records());
+
+    Map<String, String> written = outputFiles.read(Flows.BYTE_BUDGET_OUT_DIR);
+    Set<Long> expectedIds = new TreeSet<>();
+    for (long id = 0; id < file.records(); id++) {
+      if (id % 7 != 6) {
+        expectedIds.add(id);
+      }
+    }
+    Set<Long> writtenIds = new TreeSet<>();
+    written.forEach(
+        (name, content) -> {
+          assertThat(name).as("file name").endsWith(".json");
+          JsonNode record = readJson(name, content);
+          assertThat(record.fieldNames()).toIterable().as(name).containsExactlyInAnyOrder("id", "number_to_multiply", "payload", "multiplied_number");
+          long id = record.get("id").asLong();
+          long number = record.get("number_to_multiply").asLong();
+          assertThat(number).as("number_to_multiply of record %d", id).isEqualTo(id + 1);
+          assertThat(record.get("multiplied_number").isIntegralNumber()).as("multiplied_number is a number").isTrue();
+          assertThat(record.get("multiplied_number").asLong())
+              .as("multiplied_number of record %d", id)
+              .isEqualTo(number * Flows.BYTE_BUDGET_MULTIPLY_BY);
+          writtenIds.add(id);
+        });
+    assertThat(written).as("files written").hasSize(expectedIds.size());
+    assertThat(writtenIds).as("records written").isEqualTo(expectedIds);
+  }
+
+  private static JsonNode readJson(String name, String content) {
+    try {
+      return JSON.readTree(content);
+    } catch (java.io.IOException e) {
+      throw new AssertionError(name + " is not JSON: " + content, e);
+    }
   }
 
   private void oversizedFileRunsAndIsReleased() {

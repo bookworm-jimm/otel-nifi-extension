@@ -90,6 +90,16 @@ final class Flows {
   /** Records per second that the flow's throttle lets through (it stands in for the slow middle of the flow). */
   static final String BYTE_BUDGET_RECORDS_PER_SECOND = "150";
 
+  /**
+   * The constant the flow's Jolt step multiplies {@code number_to_multiply} by to get {@code
+   * multiplied_number}. The work between the split and the release of the record bytes.
+   */
+  static final int BYTE_BUDGET_MULTIPLY_BY = 7;
+
+  /** Jolt specification of that step: add {@code multiplied_number} to the record. */
+  static final String BYTE_BUDGET_JOLT_SPEC =
+      "{\"multiplied_number\":\"=multiply(@(1,number_to_multiply)," + BYTE_BUDGET_MULTIPLY_BY + ")\"}";
+
   /** Bucket the {@code s3} flow reads. */
   static final String S3_BUCKET = "nifi-test";
 
@@ -118,6 +128,10 @@ final class Flows {
   private static final String BUDGET_SERVICE = BUDGET_PACKAGE + "RedisByteBudgetService";
   private static final String REDIS_POOL = "org.apache.nifi.redis.service.RedisConnectionPoolService";
   private static final String SPLIT_AVRO = "org.apache.nifi.processors.avro.SplitAvro";
+  private static final String CONVERT_RECORD = "org.apache.nifi.processors.standard.ConvertRecord";
+  private static final String JOLT_TRANSFORM_JSON = "org.apache.nifi.processors.jolt.JoltTransformJSON";
+  private static final String AVRO_READER = "org.apache.nifi.avro.AvroReader";
+  private static final String JSON_WRITER = "org.apache.nifi.json.JsonRecordSetWriter";
   private static final String CONTROL_RATE = "org.apache.nifi.processors.standard.ControlRate";
   private static final String ROUTE_ON_ATTRIBUTE = "org.apache.nifi.processors.standard.RouteOnAttribute";
   private static final String PUT_FILE = "org.apache.nifi.processors.standard.PutFile";
@@ -308,10 +322,15 @@ final class Flows {
    *   FetchS3Object failure -> Release(file) -> DeadLetter
    *   SplitAvro failure     -> Release(batch) -> DeadLetter
    *   SplitAvro original    -> ZeroRecords?  -> Release(batch)
-   *   SplitAvro split       -> Throttle -> NameRecord -> SimulatedWrite
+   *   SplitAvro split       -> Throttle -> NameRecord -> ConvertRecord(Avro to JSON) -> JoltTransformJSON
+   *                         -> SimulatedWrite
    *     ok     -> PutFile -> Release(record)
-   *     failed -> Release(record) -> DeadLetter   (PutFile failure too)
+   *     failed -> Release(record) -> DeadLetter   (ConvertRecord, Jolt and PutFile failure too)
    * </pre>
+   *
+   * ConvertRecord and JoltTransformJSON are the work between the split and the release of the record bytes: the
+   * record, which has the field {@code number_to_multiply}, is converted to JSON and gets the field {@code
+   * multiplied_number}, {@code number_to_multiply} times {@value #BYTE_BUDGET_MULTIPLY_BY}.
    */
   private static List<Processor> byteBudget(NiFiClient nifi, String groupId, String groupName, String suffix) {
     String parameterContext = nifi.createParameterContext(groupName, BYTE_BUDGET_PARAMETERS);
@@ -336,6 +355,19 @@ final class Flows {
                 "Record Budget Limit", "#{record.limit.bytes}",
                 "Record Bytes Multiplier", "#{record.bytes.multiplier}",
                 "Lease TTL", "2 hours"));
+    String avroReader =
+        nifi.createControllerService(
+            groupId,
+            AVRO_READER,
+            "AvroReader" + suffix,
+            Map.of());
+    // one JSON object per FlowFile (a FlowFile has one record), not an array of one
+    String jsonWriter =
+        nifi.createControllerService(
+            groupId,
+            JSON_WRITER,
+            "JsonWriter" + suffix,
+            Map.of("Output Grouping", "output-oneline"));
     String credentials =
         nifi.createControllerService(
             groupId,
@@ -397,8 +429,26 @@ final class Flows {
             groupId,
             UPDATE_ATTRIBUTE,
             "NameRecord" + suffix,
-            Map.of("filename", "${fragment.identifier}-${fragment.index}.avro"),
+            Map.of("filename", "${fragment.identifier}-${fragment.index}.json"),
             List.of("failure"),
+            "0 sec");
+    Processor convertToJson =
+        nifi.createProcessor(
+            groupId,
+            CONVERT_RECORD,
+            "ConvertToJson" + suffix,
+            Map.of("Record Reader", avroReader, "Record Writer", jsonWriter),
+            List.of(),
+            "0 sec");
+    Processor multiply =
+        nifi.createProcessor(
+            groupId,
+            JOLT_TRANSFORM_JSON,
+            "Multiply" + suffix,
+            Map.of(
+                "Jolt Transform", "jolt-transform-modify-overwrite",
+                "Jolt Specification", BYTE_BUDGET_JOLT_SPEC),
+            List.of(),
             "0 sec");
     Processor simulatedWrite =
         nifi.createProcessor(
@@ -445,7 +495,11 @@ final class Flows {
     nifi.connect(groupId, zeroRecords, releaseBatchZero, List.of("zero"), plain);
     nifi.connect(groupId, split, throttle, List.of("split"), plain);
     nifi.connect(groupId, throttle, nameRecord, List.of("success"), plain);
-    nifi.connect(groupId, nameRecord, simulatedWrite, List.of("success"), plain);
+    nifi.connect(groupId, nameRecord, convertToJson, List.of("success"), plain);
+    nifi.connect(groupId, convertToJson, multiply, List.of("success"), plain);
+    nifi.connect(groupId, convertToJson, releaseFailed, List.of("failure"), noBackPressure);
+    nifi.connect(groupId, multiply, simulatedWrite, List.of("success"), plain);
+    nifi.connect(groupId, multiply, releaseFailed, List.of("failure"), noBackPressure);
     nifi.connect(groupId, simulatedWrite, putOut, List.of("unmatched"), plain);
     nifi.connect(groupId, simulatedWrite, releaseFailed, List.of("fail"), noBackPressure);
     nifi.connect(groupId, putOut, releaseOk, List.of("success"), plain);
@@ -463,6 +517,8 @@ final class Flows {
         releaseBatchZero,
         throttle,
         nameRecord,
+        convertToJson,
+        multiply,
         simulatedWrite,
         putOut,
         releaseOk,

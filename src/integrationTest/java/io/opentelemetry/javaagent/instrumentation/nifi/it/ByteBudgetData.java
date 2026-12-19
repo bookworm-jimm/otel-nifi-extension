@@ -23,7 +23,10 @@ import org.apache.avro.generic.GenericRecord;
  *   <li>{@code corrupt-*}: bytes that are not Avro (SplitAvro routes the file to failure)
  * </ul>
  *
- * The flow's write step fails the records whose index is 6 modulo 7, so a file with n records has
+ * Every record has {@code number_to_multiply}, its position in the file plus one: the flow converts the record to
+ * JSON and adds {@code multiplied_number}, that number times {@link Flows#BYTE_BUDGET_MULTIPLY_BY}.
+ *
+ * <p>The flow's write step fails the records whose index is 6 modulo 7, so a file with n records has
  * n / 7 failing records.
  */
 final class ByteBudgetData {
@@ -33,6 +36,7 @@ final class ByteBudgetData {
               """
               {"type":"record","name":"Event","fields":[
                 {"name":"id","type":"long"},
+                {"name":"number_to_multiply","type":"int"},
                 {"name":"payload","type":"string"}]}
               """);
 
@@ -93,6 +97,7 @@ final class ByteBudgetData {
       for (int i = 0; i < records; i++) {
         GenericRecord record = new GenericData.Record(SCHEMA);
         record.put("id", (long) i);
+        record.put("number_to_multiply", i + 1);
         StringBuilder payload = new StringBuilder(PAYLOAD_CHARS);
         for (int c = 0; c < PAYLOAD_CHARS; c++) {
           payload.append(CHARS.charAt(random.nextInt(CHARS.length())));
