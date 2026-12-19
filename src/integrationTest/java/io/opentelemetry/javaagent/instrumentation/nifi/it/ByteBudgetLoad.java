@@ -11,7 +11,7 @@ import redis.clients.jedis.Jedis;
 
 /**
  * Generates Avro files for the {@code byte-budget} flow at a steady rate for a long time, for a demo: every
- * tick stores one file in the flow's bucket and runs ListS3 once. A problem with one file is printed and the
+ * tick stores one file in the flow's bucket, which the flow's ListS3 picks up. A problem with one file is printed and the
  * next tick goes on. Stops at the end of the duration or on Ctrl-C, and prints what it did.
  */
 final class ByteBudgetLoad {
@@ -36,7 +36,6 @@ final class ByteBudgetLoad {
   private static final Pattern DURATION_PART = Pattern.compile("(\\d+)([hms])");
   private static final Duration PROGRESS_EVERY = Duration.ofSeconds(30);
 
-  private final NiFiClient nifi;
   private final Flow flow;
   private final ObjectStore objectStore;
   private final String redisHost;
@@ -49,8 +48,7 @@ final class ByteBudgetLoad {
   private volatile long oddFiles;
   private volatile long errors;
 
-  ByteBudgetLoad(NiFiClient nifi, Flow flow, ObjectStore objectStore, String redisHost, int redisPort) {
-    this.nifi = nifi;
+  ByteBudgetLoad(Flow flow, ObjectStore objectStore, String redisHost, int redisPort) {
     this.flow = flow;
     this.objectStore = objectStore;
     this.redisHost = redisHost;
@@ -148,7 +146,7 @@ final class ByteBudgetLoad {
       int count = settings.records()[(int) ((tick - 1) % settings.records().length)];
       sample = ByteBudgetData.normal("demo-" + run + "-" + tick + ".avro", count, tick);
     }
-    Flows.sendBudgetFiles(nifi, flow, List.of(sample), objectStore);
+    Flows.sendBudgetFiles(flow, List.of(sample), objectStore);
     files++;
     records += sample.records();
     bytes += sample.content().length;

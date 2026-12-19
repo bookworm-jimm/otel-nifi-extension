@@ -49,10 +49,12 @@ public final class FlowsCli {
                              read the topic "topic" to see the headers of the records
         kafka-publish-no-otel  like kafka-publish, the PublishKafka has NoOTEL in its name (no span for it)
         byte-budget  ListS3 -> gate -> FetchS3Object -> handoff -> SplitAvro -> per-record steps -> releases, with the
-                     file and record byte budgets in Redis (docs/byte-budget-flow-control.md); `send` stores N Avro
-                     files (200 to 400 records of about 1 KB each), one empty and one corrupt file, then lists them once
+                     file and record byte budgets in Redis (docs/byte-budget-flow-control.md); ListS3 runs
+                     continuously; `send` stores N Avro files (200 to 400 records of about 1 KB each), one empty and
+                     one corrupt file in its bucket for ListS3 to pick up
 
-      Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`.
+      Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`, except the
+      byte-budget flow, which lists its bucket all the time.
 
       Environment (defaults match docker/compose.yml):
         NIFI_URL=http://localhost:8080  LISTEN_HTTP_URL=http://localhost:8081
@@ -88,7 +90,14 @@ public final class FlowsCli {
               System.out.println(name + " is already provisioned");
               continue;
             }
-            Flow flow = Flows.provision(nifi, name, "");
+            Flow flow;
+            if (name.equals("byte-budget")) {
+              try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
+                flow = Flows.provisionByteBudget(nifi, "", objectStore);
+              }
+            } else {
+              flow = Flows.provision(nifi, name, "");
+            }
             System.out.println("Provisioned " + name + " (process group " + flow.groupId() + ")");
             System.out.println("  Grafana Explore (Tempo, TraceQL): "
                 + "{ span.nifi.processgroup.name = \"" + flow.groupName() + "\" }  at " + grafana + "/explore");
@@ -118,7 +127,6 @@ public final class FlowsCli {
                   (int) number(option(args, "--odd-every", "25"), "--odd-every"));
           try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
             new ByteBudgetLoad(
-                    nifi,
                     flow,
                     objectStore,
                     env("REDIS_HOST", "localhost"),
