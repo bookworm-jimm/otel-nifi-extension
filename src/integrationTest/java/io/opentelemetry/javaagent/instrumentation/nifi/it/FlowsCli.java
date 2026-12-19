@@ -155,7 +155,8 @@ public final class FlowsCli {
     if (what.equals("all") || what.equals("flow")) {
       try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
         ByteBudgetChecks flow =
-            new ByteBudgetChecks(nifi, objectStore, redisHost, redisPort, dockerComposeRedis());
+            new ByteBudgetChecks(
+                nifi, objectStore, redisHost, redisPort, dockerComposeRedis(), dockerComposeOutputFiles());
         ok &= runAll("flow", flow.scenarios());
       }
     }
@@ -176,6 +177,40 @@ public final class FlowsCli {
       }
     }
     return ok;
+  }
+
+  /** Reads and clears the files the byte-budget flow writes in the nifi service of docker/compose.yml. */
+  private static ByteBudgetChecks.OutputFiles dockerComposeOutputFiles() {
+    return new ByteBudgetChecks.OutputFiles() {
+      @Override
+      public void clear(String directory) {
+        exec("rm -f " + directory + "/*");
+      }
+
+      @Override
+      public java.util.Map<String, String> read(String directory) {
+        return ByteBudgetChecks.parseFiles(exec("cd " + directory + " && " + ByteBudgetChecks.PRINT_FILES));
+      }
+
+      private String exec(String script) {
+        try {
+          Process process =
+              new ProcessBuilder("docker", "compose", "-f", "docker/compose.yml", "exec", "-T", "nifi", "sh", "-c", script)
+                  .redirectError(ProcessBuilder.Redirect.INHERIT)
+                  .start();
+          String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+          if (process.waitFor() != 0) {
+            throw new IllegalStateException("'" + script + "' failed in the nifi service");
+          }
+          return output;
+        } catch (java.io.IOException e) {
+          throw new IllegalStateException(e);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    };
   }
 
   /** Stops and starts the redis service of docker/compose.yml with docker compose. */

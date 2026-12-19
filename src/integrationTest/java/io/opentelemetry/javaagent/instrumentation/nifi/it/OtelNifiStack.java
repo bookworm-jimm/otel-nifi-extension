@@ -105,6 +105,38 @@ final class OtelNifiStack implements AutoCloseable {
     };
   }
 
+  /** Reads and clears the files the byte-budget flow writes in the NiFi container. */
+  ByteBudgetChecks.OutputFiles outputFiles() {
+    var nifi = compose.getContainerByServiceName("nifi").orElseThrow();
+    return new ByteBudgetChecks.OutputFiles() {
+      @Override
+      public void clear(String directory) {
+        exec("rm -f " + directory + "/*");
+      }
+
+      @Override
+      public Map<String, String> read(String directory) {
+        return ByteBudgetChecks.parseFiles(
+            exec("cd " + directory + " && " + ByteBudgetChecks.PRINT_FILES));
+      }
+
+      private String exec(String script) {
+        try {
+          var result = nifi.execInContainer("sh", "-c", script);
+          if (result.getExitCode() != 0) {
+            throw new IllegalStateException("'" + script + "' failed: " + result.getStderr());
+          }
+          return result.getStdout();
+        } catch (IOException e) {
+          throw new IllegalStateException(e);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    };
+  }
+
   URI tempoUri() {
     return URI.create("http://localhost:" + tempoPort);
   }

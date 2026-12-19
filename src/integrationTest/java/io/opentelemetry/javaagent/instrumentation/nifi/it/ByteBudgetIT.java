@@ -50,7 +50,12 @@ class ByteBudgetIT {
   Stream<DynamicTest> flow() {
     ByteBudgetChecks checks =
         new ByteBudgetChecks(
-            nifi, stack.objectStore(), "localhost", stack.redisPort(), stack.redisControl());
+            nifi,
+            stack.objectStore(),
+            "localhost",
+            stack.redisPort(),
+            stack.redisControl(),
+            stack.outputFiles());
     return tests(checks.scenarios());
   }
 
