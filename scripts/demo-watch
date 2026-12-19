@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Watch the heap and the garbage collection of NiFi (system diagnostics of the NiFi API) next to the bytes in flight of
+# the byte budgets, one line per sample. The collector columns show what happened since the previous line.
+#
+#   scripts/demo-watch [--interval 5] [--duration 1h]
+#
+#   --interval  seconds between samples (default 5)
+#   --duration  stop after this long: 90s, 30m, 2h (default: until Ctrl-C)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec scripts/nifi-flows diagnostics "$@"

@@ -70,6 +70,11 @@ final class ObjectStore implements AutoCloseable {
     }
   }
 
+  /** Stores a file as an object, streaming it from disk. */
+  void putFile(String bucket, String key, java.nio.file.Path file) {
+    s3.putObject(PutObjectRequest.builder().bucket(bucket).key(key).build(), RequestBody.fromFile(file));
+  }
+
   /** Stores an object with binary content. */
   void putBytes(String bucket, String key, byte[] content) {
     s3.putObject(

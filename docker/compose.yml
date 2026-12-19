@@ -32,6 +32,9 @@ services:
         exec sh /tmp/start-http.sh
     environment:
       NIFI_WEB_HTTP_PORT: "8080"
+      # JVM heap of NiFi (the image's default is 512m). A 200 MB record needs room: the demo data has them.
+      NIFI_JVM_HEAP_INIT: "${NIFI_JVM_HEAP_INIT:-1g}"
+      NIFI_JVM_HEAP_MAX: "${NIFI_JVM_HEAP_MAX:-4g}"
     ports:
       - "${NIFI_PORT:-8080}:8080"
       # ListenHTTP (flow `listen-http`)

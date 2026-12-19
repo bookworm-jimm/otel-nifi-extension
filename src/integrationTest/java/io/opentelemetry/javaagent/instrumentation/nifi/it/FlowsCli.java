@@ -2,6 +2,7 @@ package io.opentelemetry.javaagent.instrumentation.nifi.it;
 
 import io.opentelemetry.javaagent.instrumentation.nifi.it.Flows.Flow;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 
@@ -18,12 +19,20 @@ public final class FlowsCli {
         list                   show the flows and whether they exist in NiFi
         provision <flow|all>   create the flow and start it
         send <flow> [-n N]     send N messages (default 1) into the flow
-        generate byte-budget [--duration 1h] [--rate 12] [--records 200,300,400] [--odd-every 25]
-                               keep sending Avro files to the byte-budget flow, for a demo: one file every
-                               60/rate seconds until the duration is over (90s, 30m, 2h, 1h30m) or Ctrl-C.
-                               --rate is files per minute, --records the record counts the files get in turn
-                               (about 1 KB per record), --odd-every makes every Nth file empty or corrupt
-                               in turn (0: never). Prints the progress and the bytes in flight every 30 s.
+        generate byte-budget [--duration 1h] [--rate 40] [--records 1-36] [--record-size 1KB-200MB]
+                             [--tail 0.8] [--odd-every 25] [--seed N]
+                               keep sending Avro files that look like the production ones to the byte-budget flow,
+                               for a demo: one file every 60/rate seconds until the duration is over (90s, 30m,
+                               2h, 1h30m) or Ctrl-C. --rate is files per minute. Each file gets a random number of
+                               records in the --records range; each record a random size in the --record-size range,
+                               mostly small: a record is larger than x with a probability of about (min/x)^tail, so
+                               a smaller --tail gives more large records (0.8: 1 in 250 above 1 MB, 1 in 10,000
+                               above 100 MB). --odd-every makes every Nth file empty or corrupt in turn (0: never).
+                               --seed repeats a run. Prints progress and the bytes in flight every 30 s, and a line
+                               for each file with a record of 10 MB or more.
+        diagnostics [--interval 5] [--duration 1h]
+                               print NiFi's heap and garbage collection (from the system diagnostics of the NiFi API)
+                               every --interval seconds, next to the bytes in flight, until Ctrl-C or the duration
         start <flow>           start the flow's processors again (after stop)
         stop <flow>            stop the flow
         delete <flow|all>      stop the flow, drop its queued data and remove it
@@ -119,12 +128,21 @@ public final class FlowsCli {
             throw new IllegalArgumentException("generate works for the byte-budget flow only");
           }
           Flow flow = existing(nifi, "byte-budget");
+          int[] records = ByteBudgetLoad.parseRecords(option(args, "--records", "1-36"));
+          long[] recordSizes = ByteBudgetLoad.parseRecordSizes(option(args, "--record-size", "1KB-200MB"));
+          String seed = option(args, "--seed", null);
           ByteBudgetLoad.Settings settings =
               new ByteBudgetLoad.Settings(
                   ByteBudgetLoad.parseDuration(option(args, "--duration", "1h")),
-                  number(option(args, "--rate", "12"), "--rate"),
-                  ByteBudgetLoad.parseRecords(option(args, "--records", "200,300,400")),
-                  (int) number(option(args, "--odd-every", "25"), "--odd-every"));
+                  number(option(args, "--rate", "40"), "--rate"),
+                  new DemoData.Profile(
+                      records[0],
+                      records[1],
+                      recordSizes[0],
+                      recordSizes[1],
+                      number(option(args, "--tail", "0.8"), "--tail")),
+                  (int) number(option(args, "--odd-every", "25"), "--odd-every"),
+                  seed == null ? null : Long.valueOf(seed));
           try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
             new ByteBudgetLoad(
                     flow,
@@ -133,6 +151,13 @@ public final class FlowsCli {
                     Integer.parseInt(env("REDIS_PORT", "6379")))
                 .run(settings);
           }
+        }
+        case "diagnostics" -> {
+          String duration = option(args, "--duration", null);
+          new DiagnosticsWatch(nifi, env("REDIS_HOST", "localhost"), Integer.parseInt(env("REDIS_PORT", "6379")))
+              .run(
+                  Duration.ofSeconds((long) number(option(args, "--interval", "5"), "--interval")),
+                  duration == null ? null : ByteBudgetLoad.parseDuration(duration));
         }
         case "verify" -> {
           String what = args.length > 1 ? args[1] : "all";
@@ -298,9 +323,9 @@ public final class FlowsCli {
     return name.equals("all") ? Flows.NAMES : List.of(name);
   }
 
-  /** The value after {@code name} among the arguments after the flow name, or the default. */
+  /** The value after {@code name} among the arguments after the command, or the default. */
   private static String option(String[] args, String name, String defaultValue) {
-    for (int i = 2; i < args.length; i++) {
+    for (int i = 1; i < args.length; i++) {
       if (args[i].equals(name)) {
         if (i + 1 >= args.length) {
           throw new IllegalArgumentException(name + " needs a value");

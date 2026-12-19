@@ -366,6 +366,14 @@ final class NiFiClient {
     return errors;
   }
 
+  /**
+   * The system diagnostics of NiFi: heap, garbage collection, threads and repositories. {@code nodewise} adds one
+   * snapshot per node in a cluster.
+   */
+  JsonNode systemDiagnostics() {
+    return call("GET", "/nifi-api/system-diagnostics?nodewise=true", null).path("systemDiagnostics");
+  }
+
   /** Moves the processor on the canvas (x to the right, y down, in pixels). */
   void setProcessorPosition(String processorId, double x, double y) {
     int version =
