@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Empty the directories where the byte-budget flow writes its records (out) and failed records (dead) in the NiFi
+# container. A long demo writes one small file per record, so run this now and then (it can run while data flows).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+docker compose -f docker/compose.yml exec -T nifi sh -c '
+  for dir in /tmp/byte-budget/out /tmp/byte-budget/dead; do
+    [ -d "$dir" ] || continue
+    echo "$dir: $(find "$dir" -type f | wc -l) files"
+    find "$dir" -type f -delete
+  done'

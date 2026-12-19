@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Keep sending Avro files to the byte-budget flow of the demo (see scripts/demo-up).
+#
+#   scripts/demo-load [--duration 1h] [--rate 12] [--records 200,300,400] [--odd-every 25]
+#
+#   --duration   how long to run: 90s, 30m, 2h, 1h30m (default 1h)
+#   --rate       files per minute (default 12; the flow drains about 30 files of 300 records per minute, so a
+#                higher rate fills the byte budgets and the gates start to hold files back)
+#   --records    records per file, in turn; a record is about 1 KB (default 200,300,400)
+#   --odd-every  every Nth file is empty or corrupt, in turn; 0 for never (default 25)
+#
+# Stop it early with Ctrl-C. To keep it running after the terminal closes:
+#   nohup scripts/demo-load --duration 2h > /tmp/demo-load.log 2>&1 &
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec scripts/nifi-flows generate byte-budget "$@"
