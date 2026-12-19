@@ -56,7 +56,39 @@ final class Flows {
           "kafka-consume",
           "kafka-consume-batch",
           "kafka-publish",
-          "kafka-publish-no-otel");
+          "kafka-publish-no-otel",
+          "byte-budget");
+
+  /**
+   * Bucket the {@code byte-budget} flow with this group name reads: one bucket per flow, so a new flow does not
+   * list the files that an earlier one has seen.
+   */
+  static String byteBudgetBucket(String groupName) {
+    return groupName.toLowerCase(java.util.Locale.ROOT);
+  }
+
+  /** Directories in the NiFi container where the {@code byte-budget} flow writes records and dead letters. */
+  static final String BYTE_BUDGET_OUT_DIR = "/tmp/byte-budget/out";
+
+  static final String BYTE_BUDGET_DEAD_DIR = "/tmp/byte-budget/dead";
+
+  /** Redis as the NiFi container sees it, and the database number of the ledger. */
+  static final String BYTE_BUDGET_REDIS = "redis:6379";
+
+  static final String BYTE_BUDGET_REDIS_DATABASE = "1";
+
+  /**
+   * Starting values of the parameters that the budget service reads. Small, so a few files fill the budgets:
+   * the real flow uses 1 GB each.
+   */
+  static final Map<String, String> BYTE_BUDGET_PARAMETERS =
+      Map.of(
+          "file.limit.bytes", "1 MB",
+          "record.limit.bytes", "1 MB",
+          "record.bytes.multiplier", "1.0");
+
+  /** Records per second that the flow's throttle lets through (it stands in for the slow middle of the flow). */
+  static final String BYTE_BUDGET_RECORDS_PER_SECOND = "150";
 
   /** Bucket the {@code s3} flow reads. */
   static final String S3_BUCKET = "nifi-test";
@@ -79,6 +111,17 @@ final class Flows {
       "org.apache.nifi.processors.aws.credentials.provider.service.AWSCredentialsProviderControllerService";
   private static final String CONTINUE_TRACE =
       "io.opentelemetry.javaagent.instrumentation.nifi.itprocessor.ContinueTraceFromAttributes";
+  private static final String BUDGET_PACKAGE = "io.opentelemetry.javaagent.instrumentation.nifi.itprocessor.bytebudget.";
+  private static final String ACQUIRE_BUDGET = BUDGET_PACKAGE + "AcquireByteBudget";
+  private static final String HANDOFF_BUDGET = BUDGET_PACKAGE + "HandoffByteBudget";
+  private static final String RELEASE_BUDGET = BUDGET_PACKAGE + "ReleaseByteBudget";
+  private static final String BUDGET_SERVICE = BUDGET_PACKAGE + "RedisByteBudgetService";
+  private static final String REDIS_POOL = "org.apache.nifi.redis.service.RedisConnectionPoolService";
+  private static final String SPLIT_AVRO = "org.apache.nifi.processors.avro.SplitAvro";
+  private static final String CONTROL_RATE = "org.apache.nifi.processors.standard.ControlRate";
+  private static final String ROUTE_ON_ATTRIBUTE = "org.apache.nifi.processors.standard.RouteOnAttribute";
+  private static final String PUT_FILE = "org.apache.nifi.processors.standard.PutFile";
+  private static final String FIFO = "org.apache.nifi.prioritizer.FirstInFirstOutPrioritizer";
 
   record Flow(String name, String groupName, String groupId, List<Processor> processors) {
     Processor entry() {
@@ -242,6 +285,7 @@ final class Flows {
         nifi.connect(groupId, publish, log, "success");
         processors.addAll(List.of(generate, publish, log));
       }
+      case "byte-budget" -> processors.addAll(byteBudget(nifi, groupId, groupName, suffix));
       default -> throw new IllegalArgumentException("Unknown flow '" + name + "'. Flows: " + NAMES);
     }
     Flow flow = new Flow(name, groupName, groupId, processors);
@@ -251,6 +295,195 @@ final class Flows {
     }
     start(nifi, flow);
     return flow;
+  }
+
+  /**
+   * The byte-budget flow (docs/byte-budget-flow-control.md). The file gate, the handoff and the
+   * releases use a budget service that keeps the ledger in Redis database {@value
+   * #BYTE_BUDGET_REDIS_DATABASE}; its limits and the multiplier are parameters of a parameter context named after
+   * the group.
+   *
+   * <pre>
+   * ListS3 -> Acquire(file) -> FetchS3Object -> Handoff -> SplitAvro
+   *   FetchS3Object failure -> Release(file) -> DeadLetter
+   *   SplitAvro failure     -> Release(batch) -> DeadLetter
+   *   SplitAvro original    -> ZeroRecords?  -> Release(batch)
+   *   SplitAvro split       -> Throttle -> NameRecord -> SimulatedWrite
+   *     ok     -> PutFile -> Release(record)
+   *     failed -> Release(record) -> DeadLetter   (PutFile failure too)
+   * </pre>
+   */
+  private static List<Processor> byteBudget(NiFiClient nifi, String groupId, String groupName, String suffix) {
+    String parameterContext = nifi.createParameterContext(groupName, BYTE_BUDGET_PARAMETERS);
+    nifi.setGroupParameterContext(groupId, parameterContext);
+    String redis =
+        nifi.createControllerService(
+            groupId,
+            REDIS_POOL,
+            "Redis" + suffix,
+            Map.of(
+                "Redis Mode", "Standalone",
+                "Connection String", BYTE_BUDGET_REDIS,
+                "Database Index", BYTE_BUDGET_REDIS_DATABASE));
+    String budget =
+        nifi.createControllerService(
+            groupId,
+            BUDGET_SERVICE,
+            "Budget" + suffix,
+            Map.of(
+                "Redis Connection Pool", redis,
+                "File Budget Limit", "#{file.limit.bytes}",
+                "Record Budget Limit", "#{record.limit.bytes}",
+                "Record Bytes Multiplier", "#{record.bytes.multiplier}",
+                "Lease TTL", "2 hours"));
+    String credentials =
+        nifi.createControllerService(
+            groupId,
+            AWS_CREDENTIALS,
+            "Credentials" + suffix,
+            Map.of(
+                "Access Key ID", ObjectStore.ACCESS_KEY,
+                "Secret Access Key", ObjectStore.SECRET_KEY));
+    Map<String, String> s3 =
+        Map.of(
+            "Bucket", byteBudgetBucket(groupName),
+            "Region", ObjectStore.REGION,
+            "AWS Credentials Provider Service", credentials,
+            "Endpoint Override URL", ObjectStore.NIFI_ENDPOINT,
+            "Use Path Style Access", "true");
+    Map<String, String> service = Map.of("Byte Budget Service", budget);
+
+    Processor list = nifi.createProcessor(groupId, LIST_S3, "ListS3" + suffix, s3, List.of(), "0 sec");
+    Processor acquire =
+        nifi.createProcessor(
+            groupId, ACQUIRE_BUDGET, "Acquire-file" + suffix, service, List.of("failure"), "0 sec");
+    Processor fetch =
+        nifi.createProcessor(groupId, FETCH_S3, "FetchS3" + suffix, s3, List.of(), "0 sec");
+    Processor releaseFile = release(nifi, groupId, "Release-file" + suffix, budget, "file", List.of());
+    Processor handoff =
+        nifi.createProcessor(
+            groupId, HANDOFF_BUDGET, "Handoff" + suffix, service, List.of("failure"), "0 sec");
+    Processor split =
+        nifi.createProcessor(
+            groupId,
+            SPLIT_AVRO,
+            "SplitAvro" + suffix,
+            Map.of("Split Strategy", "Record", "Output Size", "1"),
+            List.of(),
+            "0 sec");
+    Processor releaseBatchFailed = release(nifi, groupId, "Release-batch-split-failed" + suffix, budget, "batch", List.of());
+    Processor zeroRecords =
+        nifi.createProcessor(
+            groupId,
+            ROUTE_ON_ATTRIBUTE,
+            "ZeroRecords" + suffix,
+            Map.of("zero", "${fragment.count:equals(0)}"),
+            List.of("unmatched"),
+            "0 sec");
+    Processor releaseBatchZero = release(nifi, groupId, "Release-batch-zero" + suffix, budget, "batch", List.of("success"));
+    Processor throttle =
+        nifi.createProcessor(
+            groupId,
+            CONTROL_RATE,
+            "Throttle" + suffix,
+            Map.of(
+                "Rate Control Criteria", "flowfile count",
+                "Maximum Rate", BYTE_BUDGET_RECORDS_PER_SECOND,
+                "Time Duration", "1 sec"),
+            List.of("failure"),
+            "0 sec");
+    Processor nameRecord =
+        nifi.createProcessor(
+            groupId,
+            UPDATE_ATTRIBUTE,
+            "NameRecord" + suffix,
+            Map.of("filename", "${fragment.identifier}-${fragment.index}.avro"),
+            List.of("failure"),
+            "0 sec");
+    Processor simulatedWrite =
+        nifi.createProcessor(
+            groupId,
+            ROUTE_ON_ATTRIBUTE,
+            "SimulatedWrite" + suffix,
+            Map.of("fail", "${fragment.index:mod(7):equals(6)}"),
+            List.of(),
+            "0 sec");
+    Processor putOut =
+        nifi.createProcessor(
+            groupId,
+            PUT_FILE,
+            "PutFile-out" + suffix,
+            Map.of("Directory", BYTE_BUDGET_OUT_DIR, "Conflict Resolution Strategy", "replace"),
+            List.of(),
+            "0 sec");
+    Processor releaseOk = release(nifi, groupId, "Release-record-ok" + suffix, budget, "record", List.of("success"));
+    Processor releaseFailed = release(nifi, groupId, "Release-record-failed" + suffix, budget, "record", List.of());
+    Processor deadLetter =
+        nifi.createProcessor(
+            groupId,
+            PUT_FILE,
+            "DeadLetter" + suffix,
+            Map.of("Directory", BYTE_BUDGET_DEAD_DIR, "Conflict Resolution Strategy", "replace"),
+            List.of("success", "failure"),
+            "0 sec");
+
+    // the gates keep their FlowFile at the head of the queue: first in, first out
+    Map<String, Object> fifo = Map.of("prioritizers", List.of(FIFO));
+    // failure paths never wait for a full queue
+    Map<String, Object> noBackPressure =
+        Map.of("backPressureObjectThreshold", 0, "backPressureDataSizeThreshold", "0 B");
+    Map<String, Object> plain = Map.of();
+    nifi.connect(groupId, list, acquire, List.of("success"), fifo);
+    nifi.connect(groupId, acquire, fetch, List.of("success"), plain);
+    nifi.connect(groupId, fetch, handoff, List.of("success"), fifo);
+    nifi.connect(groupId, fetch, releaseFile, List.of("failure"), noBackPressure);
+    nifi.connect(groupId, releaseFile, deadLetter, List.of("success"), noBackPressure);
+    nifi.connect(groupId, handoff, split, List.of("success"), plain);
+    nifi.connect(groupId, split, releaseBatchFailed, List.of("failure"), noBackPressure);
+    nifi.connect(groupId, releaseBatchFailed, deadLetter, List.of("success"), noBackPressure);
+    nifi.connect(groupId, split, zeroRecords, List.of("original"), plain);
+    nifi.connect(groupId, zeroRecords, releaseBatchZero, List.of("zero"), plain);
+    nifi.connect(groupId, split, throttle, List.of("split"), plain);
+    nifi.connect(groupId, throttle, nameRecord, List.of("success"), plain);
+    nifi.connect(groupId, nameRecord, simulatedWrite, List.of("success"), plain);
+    nifi.connect(groupId, simulatedWrite, putOut, List.of("unmatched"), plain);
+    nifi.connect(groupId, simulatedWrite, releaseFailed, List.of("fail"), noBackPressure);
+    nifi.connect(groupId, putOut, releaseOk, List.of("success"), plain);
+    nifi.connect(groupId, putOut, releaseFailed, List.of("failure"), noBackPressure);
+    nifi.connect(groupId, releaseFailed, deadLetter, List.of("success"), noBackPressure);
+    return List.of(
+        list,
+        acquire,
+        fetch,
+        releaseFile,
+        handoff,
+        split,
+        releaseBatchFailed,
+        zeroRecords,
+        releaseBatchZero,
+        throttle,
+        nameRecord,
+        simulatedWrite,
+        putOut,
+        releaseOk,
+        releaseFailed,
+        deadLetter);
+  }
+
+  private static Processor release(
+      NiFiClient nifi,
+      String groupId,
+      String name,
+      String budgetService,
+      String mode,
+      List<String> autoTerminate) {
+    return nifi.createProcessor(
+        groupId,
+        RELEASE_BUDGET,
+        name,
+        Map.of("Byte Budget Service", budgetService, "Mode", mode),
+        autoTerminate,
+        "0 sec");
   }
 
   /** The topic the Kafka flows with this suffix read from or publish to. */
@@ -301,6 +534,10 @@ final class Flows {
       ObjectStore objectStore,
       KafkaBroker kafka) {
     List<String> traceIds = new ArrayList<>();
+    if (flow.name().equals("byte-budget")) {
+      sendBudgetFiles(nifi, flow, count, objectStore);
+      return traceIds;
+    }
     if (flow.name().equals("s3")) {
       sendObjects(nifi, flow, count, objectStore).forEach(sent -> traceIds.add(sent.traceId()));
       return traceIds;
@@ -318,6 +555,29 @@ final class Flows {
       }
     }
     return traceIds;
+  }
+
+  /**
+   * Stores {@code count} Avro files, an empty one and a corrupt one in the bucket of the byte-budget flow,
+   * then runs ListS3 once to pick them up.
+   */
+  static List<ByteBudgetData.Sample> sendBudgetFiles(
+      NiFiClient nifi, Flow flow, int count, ObjectStore objectStore) {
+    List<ByteBudgetData.Sample> samples =
+        ByteBudgetData.samples(count, HexFormat.of().formatHex(randomBytes(4)));
+    sendBudgetFiles(nifi, flow, samples, objectStore);
+    return samples;
+  }
+
+  /** Stores these files in the bucket of the byte-budget flow, then runs ListS3 once to pick them up. */
+  static void sendBudgetFiles(
+      NiFiClient nifi, Flow flow, List<ByteBudgetData.Sample> samples, ObjectStore objectStore) {
+    String bucket = byteBudgetBucket(flow.groupName());
+    objectStore.createBucket(bucket);
+    for (ByteBudgetData.Sample sample : samples) {
+      objectStore.putBytes(bucket, sample.key(), sample.content());
+    }
+    runOnce(nifi, flow.entry());
   }
 
   /** An object stored for the s3 flow, with the trace context the "producer" put in its metadata. */

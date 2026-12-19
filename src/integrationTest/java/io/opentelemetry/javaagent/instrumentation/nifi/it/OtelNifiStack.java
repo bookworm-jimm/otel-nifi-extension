@@ -18,7 +18,7 @@ import org.testcontainers.containers.output.OutputFrame;
  * and keeps the container output so it can be inspected after a failure.
  */
 final class OtelNifiStack implements AutoCloseable {
-  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "alloy", "tempo", "grafana");
+  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "redis", "alloy", "tempo", "grafana");
 
   private final ComposeContainer compose;
   private ObjectStore objectStore;
@@ -28,6 +28,7 @@ final class OtelNifiStack implements AutoCloseable {
   private final int listenHttpPort = freePort();
   private final int s3Port = freePort();
   private final int kafkaPort = freePort();
+  private final int redisPort = freePort();
   private final int tempoPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
@@ -42,6 +43,7 @@ final class OtelNifiStack implements AutoCloseable {
                     "LISTEN_HTTP_PORT", String.valueOf(listenHttpPort),
                     "S3_PORT", String.valueOf(s3Port),
                     "KAFKA_PORT", String.valueOf(kafkaPort),
+                    "REDIS_PORT", String.valueOf(redisPort),
                     "TEMPO_PORT", String.valueOf(tempoPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
@@ -79,6 +81,28 @@ final class OtelNifiStack implements AutoCloseable {
       kafka = new KafkaBroker("localhost:" + kafkaPort);
     }
     return kafka;
+  }
+
+  /** Host port of the Redis of the stack. */
+  int redisPort() {
+    return redisPort;
+  }
+
+  /** Stops and starts the Redis container (the host port stays the same). */
+  ByteBudgetChecks.RedisControl redisControl() {
+    String id = compose.getContainerByServiceName("redis").orElseThrow().getContainerId();
+    var docker = org.testcontainers.DockerClientFactory.instance().client();
+    return new ByteBudgetChecks.RedisControl() {
+      @Override
+      public void stop() {
+        docker.stopContainerCmd(id).exec();
+      }
+
+      @Override
+      public void start() {
+        docker.startContainerCmd(id).exec();
+      }
+    };
   }
 
   URI tempoUri() {
