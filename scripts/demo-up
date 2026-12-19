@@ -26,5 +26,6 @@ cat <<MSG
 Ready.
   NiFi:     $nifi_url/nifi
   Grafana:  ${GRAFANA_URL:-http://localhost:3000}
-Generate data with: scripts/demo-load --duration 1h --rate 12
+Generate data with: scripts/demo-load
+Watch NiFi's heap and GC with: scripts/demo-watch
 MSG

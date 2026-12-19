@@ -28,7 +28,7 @@ flowchart TD
   S -->|original| Z{fragment.count = 0?}
   Z -->|yes| R2
   Z -->|no| T[auto-terminate]
-  S -->|split| P[Throttle, NameRecord]
+  S -->|split| P[NameRecord]
   P --> CV[ConvertRecord: Avro to JSON]
   CV --> JT[JoltTransformJSON: add multiplied_number]
   JT --> W[write to external system]

@@ -88,8 +88,8 @@ final class Flows {
           "record.limit.bytes", "1 MB",
           "record.bytes.multiplier", "1.0");
 
-  /** Records per second that the flow's throttle lets through (it stands in for the slow middle of the flow). */
-  static final String BYTE_BUDGET_RECORDS_PER_SECOND = "150";
+  /** Longest string Jolt reads: a record of the demo data can be 200 MB. */
+  static final String BYTE_BUDGET_MAX_STRING_LENGTH = "250 MB";
 
   /**
    * The constant the flow's Jolt step multiplies {@code number_to_multiply} by to get {@code
@@ -133,7 +133,6 @@ final class Flows {
   private static final String JOLT_TRANSFORM_JSON = "org.apache.nifi.processors.jolt.JoltTransformJSON";
   private static final String AVRO_READER = "org.apache.nifi.avro.AvroReader";
   private static final String JSON_WRITER = "org.apache.nifi.json.JsonRecordSetWriter";
-  private static final String CONTROL_RATE = "org.apache.nifi.processors.standard.ControlRate";
   private static final String ROUTE_ON_ATTRIBUTE = "org.apache.nifi.processors.standard.RouteOnAttribute";
   private static final String PUT_FILE = "org.apache.nifi.processors.standard.PutFile";
   private static final String FIFO = "org.apache.nifi.prioritizer.FirstInFirstOutPrioritizer";
@@ -335,7 +334,7 @@ final class Flows {
    *   FetchS3Object failure -> Release(file) -> DeadLetter
    *   SplitAvro failure     -> Release(batch) -> DeadLetter
    *   SplitAvro original    -> ZeroRecords?  -> Release(batch)
-   *   SplitAvro split       -> Throttle -> NameRecord -> ConvertRecord(Avro to JSON) -> JoltTransformJSON
+   *   SplitAvro split       -> NameRecord -> ConvertRecord(Avro to JSON) -> JoltTransformJSON
    *                         -> SimulatedWrite
    *     ok     -> PutFile -> Release(record)
    *     failed -> Release(record) -> DeadLetter   (ConvertRecord, Jolt and PutFile failure too)
@@ -426,17 +425,6 @@ final class Flows {
             List.of("unmatched"),
             "0 sec");
     Processor releaseBatchZero = release(nifi, groupId, "Release-batch-zero" + suffix, budget, "batch", List.of("success"));
-    Processor throttle =
-        nifi.createProcessor(
-            groupId,
-            CONTROL_RATE,
-            "Throttle" + suffix,
-            Map.of(
-                "Rate Control Criteria", "flowfile count",
-                "Maximum Rate", BYTE_BUDGET_RECORDS_PER_SECOND,
-                "Time Duration", "1 sec"),
-            List.of("failure"),
-            "0 sec");
     Processor nameRecord =
         nifi.createProcessor(
             groupId,
@@ -460,7 +448,8 @@ final class Flows {
             "Multiply" + suffix,
             Map.of(
                 "Jolt Transform", "jolt-transform-modify-overwrite",
-                "Jolt Specification", BYTE_BUDGET_JOLT_SPEC),
+                "Jolt Specification", BYTE_BUDGET_JOLT_SPEC,
+                "Max String Length", BYTE_BUDGET_MAX_STRING_LENGTH),
             List.of(),
             "0 sec");
     Processor simulatedWrite =
@@ -506,8 +495,7 @@ final class Flows {
     nifi.connect(groupId, releaseBatchFailed, deadLetter, List.of("success"), noBackPressure);
     nifi.connect(groupId, split, zeroRecords, List.of("original"), plain);
     nifi.connect(groupId, zeroRecords, releaseBatchZero, List.of("zero"), plain);
-    nifi.connect(groupId, split, throttle, List.of("split"), plain);
-    nifi.connect(groupId, throttle, nameRecord, List.of("success"), plain);
+    nifi.connect(groupId, split, nameRecord, List.of("split"), plain);
     nifi.connect(groupId, nameRecord, convertToJson, List.of("success"), plain);
     nifi.connect(groupId, convertToJson, multiply, List.of("success"), plain);
     nifi.connect(groupId, convertToJson, releaseFailed, List.of("failure"), noBackPressure);
@@ -525,20 +513,19 @@ final class Flows {
     place(nifi, fetch, 2, 0);
     place(nifi, handoff, 3, 0);
     place(nifi, split, 4, 0);
-    place(nifi, throttle, 5, 0);
-    place(nifi, nameRecord, 6, 0);
-    place(nifi, convertToJson, 7, 0);
-    place(nifi, multiply, 8, 0);
-    place(nifi, simulatedWrite, 9, 0);
-    place(nifi, putOut, 10, 0);
-    place(nifi, releaseOk, 11, 0);
+    place(nifi, nameRecord, 5, 0);
+    place(nifi, convertToJson, 6, 0);
+    place(nifi, multiply, 7, 0);
+    place(nifi, simulatedWrite, 8, 0);
+    place(nifi, putOut, 9, 0);
+    place(nifi, releaseOk, 10, 0);
     // failures: fetch, split, and the record steps (convert, multiply, write) each release and go down
     place(nifi, releaseFile, 2, 1);
     place(nifi, releaseBatchFailed, 4, 1);
     place(nifi, zeroRecords, 5, 1);
     place(nifi, releaseBatchZero, 6, 1);
-    place(nifi, releaseFailed, 8.5, 1);
-    place(nifi, deadLetter, 5.5, 2);
+    place(nifi, releaseFailed, 7.5, 1);
+    place(nifi, deadLetter, 5, 2);
     return List.of(
         list,
         acquire,
@@ -549,7 +536,6 @@ final class Flows {
         releaseBatchFailed,
         zeroRecords,
         releaseBatchZero,
-        throttle,
         nameRecord,
         convertToJson,
         multiply,
