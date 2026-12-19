@@ -47,6 +47,14 @@ services:
       - alloy
       - minio
       - kafka
+      - redis
+
+  # Redis for the byte-budget flow (ledger of the file and record byte budgets). NiFi reaches it at redis:6379.
+  # The flow uses database 1 (see Flows.java).
+  redis:
+    image: redis:7.2-bookworm
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
 
   # Apache Kafka, one KRaft node (no ZooKeeper), for the Kafka processors. NiFi reaches it at kafka:9092. The host
   # (the tests, scripts/nifi-flows) reaches it at localhost:${KAFKA_PORT}: the broker advertises exactly that address on

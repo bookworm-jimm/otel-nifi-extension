@@ -21,6 +21,10 @@ public final class FlowsCli {
         start <flow>           start the flow's processors again (after stop)
         stop <flow>            stop the flow
         delete <flow|all>      stop the flow, drop its queued data and remove it
+        verify [script|flow]   run the checks of the byte-budget flow (docs/byte-budget-flow-control.md): `script` checks
+                               the Lua scripts in Redis database 2, `flow` runs the flow with test data and settings in
+                               NiFi and watches the ledger in Redis database 1 (it stops and starts the Redis container);
+                               without an argument both. Needs the stack to be up and no byte-budget flow provisioned.
 
       Flows:
         chain        GenerateFlowFile -> UpdateAttribute -> LogAttribute
@@ -38,12 +42,16 @@ public final class FlowsCli {
         kafka-publish        GenerateFlowFile -> PublishKafka -> LogAttribute; `send` runs the generator;
                              read the topic "topic" to see the headers of the records
         kafka-publish-no-otel  like kafka-publish, the PublishKafka has NoOTEL in its name (no span for it)
+        byte-budget  ListS3 -> gate -> FetchS3Object -> handoff -> SplitAvro -> per-record steps -> releases, with the
+                     file and record byte budgets in Redis (docs/byte-budget-flow-control.md); `send` stores N Avro
+                     files (200 to 400 records of about 1 KB each), one empty and one corrupt file, then lists them once
 
       Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`.
 
       Environment (defaults match docker/compose.yml):
         NIFI_URL=http://localhost:8080  LISTEN_HTTP_URL=http://localhost:8081
         GRAFANA_URL=http://localhost:3000  S3_URL=http://localhost:9000  KAFKA_BOOTSTRAP=localhost:9094
+        REDIS_HOST=localhost  REDIS_PORT=6379
       """;
 
   private FlowsCli() {}
@@ -91,6 +99,12 @@ public final class FlowsCli {
           System.out.println("Sent " + count + " message(s) to " + flow.name());
           traceIds.forEach(id -> System.out.println("  trace id " + id));
         }
+        case "verify" -> {
+          String what = args.length > 1 ? args[1] : "all";
+          if (!verify(nifi, what)) {
+            System.exit(1);
+          }
+        }
         case "start" -> Flows.start(nifi, existing(nifi, flowName(args)));
         case "stop" -> Flows.stop(nifi, existing(nifi, flowName(args)));
         case "delete" -> {
@@ -98,7 +112,18 @@ public final class FlowsCli {
             Optional<Flow> flow = Flows.find(nifi, name, "");
             if (flow.isPresent()) {
               nifi.deleteGroup(flow.get().groupId());
+              nifi.deleteParameterContext(flow.get().groupName());
+              deleteBudgetBucket(flow.get().groupName());
               System.out.println("Deleted " + name);
+            } else {
+              // an exact group name, for example one that a stopped `verify` left behind
+              Optional<String> groupId = nifi.findChildGroup(nifi.rootGroupId(), name);
+              if (groupId.isPresent()) {
+                nifi.deleteGroup(groupId.get());
+                nifi.deleteParameterContext(name);
+                deleteBudgetBucket(name);
+                System.out.println("Deleted " + name);
+              }
             }
           }
         }
@@ -107,6 +132,82 @@ public final class FlowsCli {
     } catch (IllegalArgumentException | IllegalStateException e) {
       fail(e.getMessage());
     }
+  }
+
+  /** The bucket of a byte-budget flow, with its files (nothing happens if the flow has none). */
+  private static void deleteBudgetBucket(String groupName) {
+    if (groupName.startsWith("byte-budget")) {
+      try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
+        objectStore.deleteBucketWithObjects(Flows.byteBudgetBucket(groupName));
+      }
+    }
+  }
+
+  private static boolean verify(NiFiClient nifi, String what) {
+    String redisHost = env("REDIS_HOST", "localhost");
+    int redisPort = Integer.parseInt(env("REDIS_PORT", "6379"));
+    boolean ok = true;
+    if (what.equals("all") || what.equals("script")) {
+      try (ByteBudgetScriptChecks scripts = new ByteBudgetScriptChecks(redisHost, redisPort)) {
+        ok &= runAll("script", scripts.checks());
+      }
+    }
+    if (what.equals("all") || what.equals("flow")) {
+      try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
+        ByteBudgetChecks flow =
+            new ByteBudgetChecks(nifi, objectStore, redisHost, redisPort, dockerComposeRedis());
+        ok &= runAll("flow", flow.scenarios());
+      }
+    }
+    System.out.println(ok ? "All checks passed" : "Some checks FAILED");
+    return ok;
+  }
+
+  private static boolean runAll(String kind, java.util.Map<String, Runnable> checks) {
+    boolean ok = true;
+    for (var check : checks.entrySet()) {
+      long start = System.nanoTime();
+      try {
+        check.getValue().run();
+        System.out.printf("PASS %s: %s (%d s)%n", kind, check.getKey(), (System.nanoTime() - start) / 1_000_000_000);
+      } catch (RuntimeException | AssertionError e) {
+        ok = false;
+        System.out.printf("FAIL %s: %s%n%s%n", kind, check.getKey(), e);
+      }
+    }
+    return ok;
+  }
+
+  /** Stops and starts the redis service of docker/compose.yml with docker compose. */
+  private static ByteBudgetChecks.RedisControl dockerComposeRedis() {
+    return new ByteBudgetChecks.RedisControl() {
+      @Override
+      public void stop() {
+        compose("stop");
+      }
+
+      @Override
+      public void start() {
+        compose("start");
+      }
+
+      private void compose(String command) {
+        try {
+          Process process =
+              new ProcessBuilder("docker", "compose", "-f", "docker/compose.yml", command, "redis")
+                  .inheritIO()
+                  .start();
+          if (process.waitFor() != 0) {
+            throw new IllegalStateException("docker compose " + command + " redis failed");
+          }
+        } catch (java.io.IOException e) {
+          throw new IllegalStateException(e);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    };
   }
 
   private static Flow existing(NiFiClient nifi, String name) {

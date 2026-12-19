@@ -10,6 +10,10 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 /**
@@ -51,6 +55,25 @@ final class ObjectStore implements AutoCloseable {
     s3.putObject(
         PutObjectRequest.builder().bucket(bucket).key(key).metadata(userMetadata).build(),
         RequestBody.fromString(content));
+  }
+
+  /** Deletes the objects of the bucket and the bucket itself, if it exists. */
+  void deleteBucketWithObjects(String bucket) {
+    try {
+      for (var object :
+          s3.listObjectsV2(ListObjectsV2Request.builder().bucket(bucket).build()).contents()) {
+        s3.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(object.key()).build());
+      }
+      s3.deleteBucket(DeleteBucketRequest.builder().bucket(bucket).build());
+    } catch (NoSuchBucketException e) {
+      // nothing to delete
+    }
+  }
+
+  /** Stores an object with binary content. */
+  void putBytes(String bucket, String key, byte[] content) {
+    s3.putObject(
+        PutObjectRequest.builder().bucket(bucket).key(key).build(), RequestBody.fromBytes(content));
   }
 
   @Override
