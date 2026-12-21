@@ -14,11 +14,11 @@ import org.testcontainers.containers.ComposeContainer;
 import org.testcontainers.containers.output.OutputFrame;
 
 /**
- * Starts docker/compose.yml (NiFi + agent + extension, S3 object store, Alloy, Tempo, Grafana) on free host ports
+ * Starts docker/compose.yml (NiFi + agent + extension, S3 object store, Alloy, Tempo, Prometheus, Grafana) on free host ports
  * and keeps the container output so it can be inspected after a failure.
  */
 final class OtelNifiStack implements AutoCloseable {
-  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "alloy", "tempo", "grafana");
+  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "redis", "alloy", "tempo", "prometheus", "grafana");
 
   private final ComposeContainer compose;
   private ObjectStore objectStore;
@@ -28,7 +28,9 @@ final class OtelNifiStack implements AutoCloseable {
   private final int listenHttpPort = freePort();
   private final int s3Port = freePort();
   private final int kafkaPort = freePort();
+  private final int redisPort = freePort();
   private final int tempoPort = freePort();
+  private final int prometheusPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
 
@@ -42,7 +44,9 @@ final class OtelNifiStack implements AutoCloseable {
                     "LISTEN_HTTP_PORT", String.valueOf(listenHttpPort),
                     "S3_PORT", String.valueOf(s3Port),
                     "KAFKA_PORT", String.valueOf(kafkaPort),
+                    "REDIS_PORT", String.valueOf(redisPort),
                     "TEMPO_PORT", String.valueOf(tempoPort),
+                    "PROMETHEUS_PORT", String.valueOf(prometheusPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
     for (String service : SERVICES) {
@@ -81,8 +85,66 @@ final class OtelNifiStack implements AutoCloseable {
     return kafka;
   }
 
+  /** Host port of the Redis of the stack. */
+  int redisPort() {
+    return redisPort;
+  }
+
+  /** Stops and starts the Redis container (the host port stays the same). */
+  ByteBudgetChecks.RedisControl redisControl() {
+    String id = compose.getContainerByServiceName("redis").orElseThrow().getContainerId();
+    var docker = org.testcontainers.DockerClientFactory.instance().client();
+    return new ByteBudgetChecks.RedisControl() {
+      @Override
+      public void stop() {
+        docker.stopContainerCmd(id).exec();
+      }
+
+      @Override
+      public void start() {
+        docker.startContainerCmd(id).exec();
+      }
+    };
+  }
+
+  /** Reads and clears the files the byte-budget flow writes in the NiFi container. */
+  ByteBudgetChecks.OutputFiles outputFiles() {
+    var nifi = compose.getContainerByServiceName("nifi").orElseThrow();
+    return new ByteBudgetChecks.OutputFiles() {
+      @Override
+      public void clear(String directory) {
+        exec("rm -f " + directory + "/*");
+      }
+
+      @Override
+      public Map<String, String> read(String directory) {
+        return ByteBudgetChecks.parseFiles(
+            exec("cd " + directory + " && " + ByteBudgetChecks.PRINT_FILES));
+      }
+
+      private String exec(String script) {
+        try {
+          var result = nifi.execInContainer("sh", "-c", script);
+          if (result.getExitCode() != 0) {
+            throw new IllegalStateException("'" + script + "' failed: " + result.getStderr());
+          }
+          return result.getStdout();
+        } catch (IOException e) {
+          throw new IllegalStateException(e);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    };
+  }
+
   URI tempoUri() {
     return URI.create("http://localhost:" + tempoPort);
+  }
+
+  URI prometheusUri() {
+    return URI.create("http://localhost:" + prometheusPort);
   }
 
   URI grafanaUri() {

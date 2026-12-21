@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Keep sending Avro files that look like the production ones to the byte-budget flow of the demo (see scripts/demo-up).
+#
+#   scripts/demo-load [--duration 1h] [--rate 40] [--records 1-36] [--record-size 1KB-200MB] [--tail 0.8]
+#                     [--odd-every 25] [--seed N]
+#
+#   --duration     how long to run: 90s, 30m, 2h, 1h30m (default 1h)
+#   --rate         files per minute (default 40)
+#   --records      records per file: a random number in this range (default 1-36)
+#   --record-size  size of a record: a random size in this range, 1000, 1KB, 1.5MB, 200MB... (default 1KB-200MB)
+#   --tail         how rare the large records are: a record is larger than x with a probability of about
+#                  (smallest/x)^tail, so a smaller number gives more large records. The default 0.8 gives 1 record
+#                  in 250 above 1 MB and 1 in 10,000 above 100 MB; the average record is about 40 KB
+#   --odd-every    every Nth file is empty or corrupt, in turn; 0 for never (default 25)
+#   --seed         makes a run repeat: the same sizes in the same order
+#
+# Stop it early with Ctrl-C. To keep it running after the terminal closes:
+#   nohup scripts/demo-load --duration 2h > /tmp/demo-load.log 2>&1 &
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec scripts/nifi-flows generate byte-budget "$@"

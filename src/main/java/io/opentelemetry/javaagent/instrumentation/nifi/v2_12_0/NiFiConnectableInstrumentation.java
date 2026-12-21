@@ -47,11 +47,17 @@ public class NiFiConnectableInstrumentation implements TypeInstrumentation {
         @Advice.This Connectable connectable,
         @Advice.Argument(0) ProcessContext processContext) {
       ActiveConnectableSaver.set(connectable, processContext);
+      // last on enter and first on exit, so that the trigger is measured and not this advice
+      ProcessorAllocationMetrics.enter(connectable);
     }
 
     @Advice.OnMethodExit(suppress = Throwable.class, onThrowable = Throwable.class)
     public static void onExit() {
-      ActiveConnectableSaver.remove();
+      try {
+        ProcessorAllocationMetrics.exit();
+      } finally {
+        ActiveConnectableSaver.remove();
+      }
     }
   }
 }
