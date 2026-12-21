@@ -1,0 +1,4 @@
+# Nothing is scraped: the OpenTelemetry metrics of NiFi arrive over OTLP (Alloy -> /api/v1/otlp, enabled by
+# --web.enable-otlp-receiver in docker/compose.yml).
+global:
+  scrape_interval: 15s

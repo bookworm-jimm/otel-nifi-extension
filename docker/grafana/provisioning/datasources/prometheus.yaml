@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    jsonData:
+      # NiFi exports its metrics every 5 s (docker/nifi/bootstrap-otel.conf)
+      timeInterval: 5s

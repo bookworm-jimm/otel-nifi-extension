@@ -1,4 +1,4 @@
-// Receive OTLP from the instrumented applications and forward traces to Tempo.
+// Receive OTLP from the instrumented applications and forward traces to Tempo and metrics to Prometheus.
 otelcol.receiver.otlp "default" {
   grpc {
     endpoint = "0.0.0.0:4317"
@@ -7,19 +7,31 @@ otelcol.receiver.otlp "default" {
     endpoint = "0.0.0.0:4318"
   }
   output {
-    traces = [otelcol.processor.batch.default.input]
+    traces  = [otelcol.processor.batch.default.input]
+    metrics = [otelcol.processor.batch.default.input]
   }
 }
 
 otelcol.processor.batch "default" {
   output {
-    traces = [otelcol.exporter.otlp.tempo.input]
+    traces  = [otelcol.exporter.otlp.tempo.input]
+    metrics = [otelcol.exporter.otlphttp.prometheus.input]
   }
 }
 
 otelcol.exporter.otlp "tempo" {
   client {
     endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
+
+// Prometheus takes OTLP at /api/v1/otlp/v1/metrics (--web.enable-otlp-receiver)
+otelcol.exporter.otlphttp "prometheus" {
+  client {
+    endpoint = "http://prometheus:9090/api/v1/otlp"
     tls {
       insecure = true
     }

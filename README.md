@@ -52,6 +52,25 @@ agent's configuration file, or in declarative configuration under `instrumentati
 (`external_propagation_processors`, `use_links_processors`, `external_propagation_thread_prefixes`). An empty list
 cannot be set through system properties or environment variables; it falls back to the default.
 
+## Metrics
+
+The extension measures the heap that each processor allocates and exports it through the agent's metrics exporter
+(`otel.metrics.exporter`, not `none`). The JVM has no per-component heap accounting, so the numbers come from the
+allocation counter of the thread that runs the processor: the bytes allocated between entering and leaving
+`onTrigger`. This is allocation, garbage included, not live heap. Allocation on threads that a processor starts
+itself is not counted.
+
+| Metric                             | Type      | Unit | Description                                                                                                                                                                                  |
+|------------------------------------|-----------|------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `nifi.processor.allocated`         | Counter   | `By` | Heap allocated while the processor runs. Use `rate()` for bytes per second.                                                                                                                  |
+| `nifi.processor.trigger.allocated` | Histogram | `By` | Heap allocated by one `onTrigger`, in buckets from 1 KB to 4 GB. Large records show up in the tail.                                                                                         |
+| `nifi.processor.working_set`       | Gauge     | `By` | The most heap that one trigger had allocated at any moment since the last export, running triggers included (concurrent triggers of one processor are added up). 0 when idle. Close to what a trigger holds in memory when it keeps its data in memory. |
+
+Attributes: `nifi.processor.id`, `nifi.processor.name`, `nifi.processor.type`, `nifi.process_group.id`,
+`nifi.process_group.name`. Only processors are measured, not ports or funnels.
+
+The first trigger of a processor on a new JVM can allocate a lot (class loading and initialization of what it uses).
+
 ## Tags Options
 You can stop tracing a single processor at runtime by adding the `NoOTEL` tag **anywhere** in that
 processor's **name** on the canvas
@@ -63,14 +82,17 @@ processor's **name** on the canvas
 ## Local test stack
 
 `docker/compose.yml` starts Apache NiFi 2.12.0 (served over plain HTTP, see the compose file) with the agent and this extension, an S3-compatible object store, Apache Kafka, plus
-Grafana Alloy, Tempo and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana (Explore > Tempo).
+Grafana Alloy, Tempo, Prometheus and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana
+(Explore > Tempo). Metrics go NiFi -> Alloy -> Prometheus (OTLP, every 5 s); the Grafana dashboard "NiFi processor
+memory" shows the heap allocation of each processor next to the JVM heap and GC time.
 
 ```bash
 ./gradlew stageDockerAssets
 docker compose -f docker/compose.yml up -d
 ```
 
-NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:3000.
+NiFi: http://localhost:8080/nifi (no authentication). Grafana: http://localhost:3000 (dashboard at
+http://localhost:3000/d/nifi-processor-memory). Prometheus: http://localhost:9090.
 
 Provision small flows and send test data to them (for exploring spans in Grafana):
 

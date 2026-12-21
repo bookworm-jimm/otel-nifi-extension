@@ -1,17 +1,18 @@
 # Apache NiFi 2.12.0 instrumented with the OpenTelemetry Java agent and this extension, an S3-compatible
-# object store (for ListS3/FetchS3Object), Apache Kafka (for ConsumeKafka/PublishKafka), exporting traces through
-# Grafana Alloy to Tempo, explorable in Grafana.
+# object store (for ListS3/FetchS3Object), Apache Kafka (for ConsumeKafka/PublishKafka), exporting traces and metrics
+# through Grafana Alloy to Tempo and Prometheus, explorable in Grafana.
 #
 #   ./gradlew stageDockerAssets
 #   docker compose -f docker/compose.yml up -d
 #
 # NiFi UI:  http://localhost:8080/nifi   (HTTP only, no authentication)
-# Grafana:  http://localhost:3000        (anonymous admin; Explore > Tempo)
+# Grafana:  http://localhost:3000        (anonymous admin; Explore > Tempo; dashboard "NiFi processor memory")
+# Prometheus: http://localhost:9090
 #
 # Kafka:    localhost:9094               (NiFi uses kafka:9092 inside the network)
 #
-# Host ports can be overridden with NIFI_PORT, LISTEN_HTTP_PORT, S3_PORT, KAFKA_PORT, GRAFANA_PORT, TEMPO_PORT and
-# ALLOY_UI_PORT.
+# Host ports can be overridden with NIFI_PORT, LISTEN_HTTP_PORT, S3_PORT, KAFKA_PORT, GRAFANA_PORT, TEMPO_PORT,
+# PROMETHEUS_PORT and ALLOY_UI_PORT.
 name: otel-nifi
 
 services:
@@ -107,6 +108,22 @@ services:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
     depends_on:
       - tempo
+      - prometheus
+
+  # Metrics store. NiFi's metrics are pushed to it over OTLP by Alloy; nothing is scraped. Data lives in a tmpfs.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=12h
+      - --web.enable-otlp-receiver
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    tmpfs:
+      - /prometheus:mode=1777
 
   tempo:
     image: grafana/tempo:2.10.11
@@ -128,5 +145,8 @@ services:
       - "${GRAFANA_PORT:-3000}:3000"
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - tempo
+      - prometheus
