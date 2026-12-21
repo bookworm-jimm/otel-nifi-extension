@@ -90,6 +90,8 @@ services:
     environment:
       MINIO_ROOT_USER: test-access-key
       MINIO_ROOT_PASSWORD: test-secret-key
+      # Prometheus reads the bucket usage metrics without a token (docker/prometheus/prometheus.yml)
+      MINIO_PROMETHEUS_AUTH_TYPE: public
     ports:
       - "${S3_PORT:-9000}:9000"
     tmpfs:
@@ -110,7 +112,8 @@ services:
       - tempo
       - prometheus
 
-  # Metrics store. NiFi's metrics are pushed to it over OTLP by Alloy; nothing is scraped. Data lives in a tmpfs.
+  # Metrics store. NiFi's metrics are pushed to it over OTLP by Alloy; only the object store's bucket usage is scraped
+  # (docker/prometheus/prometheus.yml). Data lives in a tmpfs.
   prometheus:
     image: prom/prometheus:v3.17.0
     command:
@@ -124,6 +127,8 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     tmpfs:
       - /prometheus:mode=1777
+    depends_on:
+      - minio
 
   tempo:
     image: grafana/tempo:2.10.11

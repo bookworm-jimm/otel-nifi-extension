@@ -73,6 +73,14 @@ final class Flows {
 
   static final String BYTE_BUDGET_DEAD_DIR = "/tmp/byte-budget/dead";
 
+  /** What the {@code byte-budget} flow does with a file it wrote to one of these directories once the record is done. */
+  enum WrittenFiles {
+    /** DeleteFile removes it, so a long run does not fill the disk. */
+    DELETE,
+    /** It stays, for checks that read what was written. */
+    KEEP
+  }
+
   /** Redis as the NiFi container sees it, and the database number of the ledger. */
   static final String BYTE_BUDGET_REDIS = "redis:6379";
 
@@ -136,6 +144,7 @@ final class Flows {
   private static final String JSON_WRITER = "org.apache.nifi.json.JsonRecordSetWriter";
   private static final String ROUTE_ON_ATTRIBUTE = "org.apache.nifi.processors.standard.RouteOnAttribute";
   private static final String PUT_FILE = "org.apache.nifi.processors.standard.PutFile";
+  private static final String DELETE_FILE = "org.apache.nifi.processors.standard.DeleteFile";
   private static final String FIFO = "org.apache.nifi.prioritizer.FirstInFirstOutPrioritizer";
 
   record Flow(String name, String groupName, String groupId, List<Processor> processors) {
@@ -163,18 +172,22 @@ final class Flows {
    * The {@code byte-budget} flow. Its ListS3 starts at once and lists its bucket every 15 seconds, and ListS3 fails
    * while the bucket is missing, so the bucket is created first.
    */
-  static Flow provisionByteBudget(NiFiClient nifi, String suffix, ObjectStore objectStore) {
-    objectStore.createBucket(byteBudgetBucket("byte-budget" + suffix));
-    return provision(nifi, "byte-budget", suffix);
+  static Flow provisionByteBudget(
+      NiFiClient nifi, String suffix, ObjectStore objectStore, WrittenFiles writtenFiles) {
+    String groupName = "byte-budget" + suffix;
+    objectStore.createBucket(byteBudgetBucket(groupName));
+    String groupId = createGroup(nifi, groupName);
+    return validateAndStart(
+        nifi,
+        new Flow("byte-budget", groupName, groupId, byteBudget(nifi, groupId, groupName, suffix, writtenFiles)));
   }
 
   static Flow provision(NiFiClient nifi, String name, String suffix) {
-    String rootId = nifi.rootGroupId();
-    String groupName = name + suffix;
-    if (nifi.findChildGroup(rootId, groupName).isPresent()) {
-      throw new IllegalStateException("Flow '" + groupName + "' already exists");
+    if (name.equals("byte-budget")) {
+      throw new IllegalArgumentException("The byte-budget flow needs its bucket: use provisionByteBudget");
     }
-    String groupId = nifi.createProcessGroup(rootId, groupName);
+    String groupName = name + suffix;
+    String groupId = createGroup(nifi, groupName);
     List<Processor> processors = new ArrayList<>();
     switch (name) {
       case "chain" -> {
@@ -309,13 +322,24 @@ final class Flows {
         nifi.connect(groupId, publish, log, "success");
         processors.addAll(List.of(generate, publish, log));
       }
-      case "byte-budget" -> processors.addAll(byteBudget(nifi, groupId, groupName, suffix));
       default -> throw new IllegalArgumentException("Unknown flow '" + name + "'. Flows: " + NAMES);
     }
-    Flow flow = new Flow(name, groupName, groupId, processors);
-    List<String> problems = nifi.validationErrors(groupId);
+    return validateAndStart(nifi, new Flow(name, groupName, groupId, processors));
+  }
+
+  /** A new process group with this name in the root group; fails if it exists. Returns its id. */
+  private static String createGroup(NiFiClient nifi, String groupName) {
+    String rootId = nifi.rootGroupId();
+    if (nifi.findChildGroup(rootId, groupName).isPresent()) {
+      throw new IllegalStateException("Flow '" + groupName + "' already exists");
+    }
+    return nifi.createProcessGroup(rootId, groupName);
+  }
+
+  private static Flow validateAndStart(NiFiClient nifi, Flow flow) {
+    List<String> problems = nifi.validationErrors(flow.groupId());
     if (!problems.isEmpty()) {
-      throw new IllegalStateException("Flow '" + groupName + "' is not valid: " + problems);
+      throw new IllegalStateException("Flow '" + flow.groupName() + "' is not valid: " + problems);
     }
     start(nifi, flow);
     return flow;
@@ -340,15 +364,21 @@ final class Flows {
    *   SplitAvro original    -> ZeroRecords?  -> Release(batch)
    *   SplitAvro split       -> NameRecord -> ConvertRecord(Avro to JSON) -> JoltTransformJSON
    *                         -> SimulatedWrite
-   *     ok     -> PutFile -> Release(record)
-   *     failed -> Release(record) -> DeadLetter   (ConvertRecord, Jolt and PutFile failure too)
+   *     ok     -> PutFile -> Release(record) -> DeleteFile(out)
+   *     failed -> Release(record) -> DeadLetter -> DeleteFile(dead)   (ConvertRecord, Jolt and PutFile failure too)
    * </pre>
    *
    * ConvertRecord and JoltTransformJSON are the work between the split and the release of the record bytes: the
    * record, which has the field {@code number_to_multiply}, is converted to JSON and gets the field {@code
    * multiplied_number}, {@code number_to_multiply} times {@value #BYTE_BUDGET_MULTIPLY_BY}.
+   *
+   * PutFile writes the records to {@value #BYTE_BUDGET_OUT_DIR} and the dead letters to {@value
+   * #BYTE_BUDGET_DEAD_DIR} in the NiFi container. With {@link WrittenFiles#DELETE} the two DeleteFile steps remove
+   * each file at the end of the flow; with {@link WrittenFiles#KEEP} they are not there and the files stay.
    */
-  private static List<Processor> byteBudget(NiFiClient nifi, String groupId, String groupName, String suffix) {
+  private static List<Processor> byteBudget(
+      NiFiClient nifi, String groupId, String groupName, String suffix, WrittenFiles writtenFiles) {
+    boolean deleteWritten = writtenFiles == WrittenFiles.DELETE;
     String parameterContext = nifi.createParameterContext(groupName, BYTE_BUDGET_PARAMETERS);
     nifi.setGroupParameterContext(groupId, parameterContext);
     String redis =
@@ -475,7 +505,9 @@ final class Flows {
             Map.of("Directory", BYTE_BUDGET_OUT_DIR, "Conflict Resolution Strategy", "replace"),
             List.of(),
             "0 sec");
-    Processor releaseOk = release(nifi, groupId, "Release-record-ok" + suffix, budget, "record", List.of("success"));
+    Processor releaseOk =
+        release(
+            nifi, groupId, "Release-record-ok" + suffix, budget, "record", deleteWritten ? List.of() : List.of("success"));
     Processor releaseFailed = release(nifi, groupId, "Release-record-failed" + suffix, budget, "record", List.of());
     Processor deadLetter =
         nifi.createProcessor(
@@ -483,7 +515,7 @@ final class Flows {
             PUT_FILE,
             "DeadLetter" + suffix,
             Map.of("Directory", BYTE_BUDGET_DEAD_DIR, "Conflict Resolution Strategy", "replace"),
-            List.of("success", "failure"),
+            deleteWritten ? List.of("failure") : List.of("success", "failure"),
             "0 sec");
 
     // the gates keep their FlowFile at the head of the queue: first in, first out
@@ -535,25 +567,53 @@ final class Flows {
     place(nifi, releaseBatchZero, 7, 1);
     place(nifi, releaseFailed, 8.5, 1);
     place(nifi, deadLetter, 6, 2);
-    return List.of(
-        list,
-        acquire,
-        fetch,
-        delete,
-        releaseFile,
-        handoff,
-        split,
-        releaseBatchFailed,
-        zeroRecords,
-        releaseBatchZero,
-        nameRecord,
-        convertToJson,
-        multiply,
-        simulatedWrite,
-        putOut,
-        releaseOk,
-        releaseFailed,
-        deadLetter);
+    List<Processor> processors =
+        new ArrayList<>(
+            List.of(
+                list,
+                acquire,
+                fetch,
+                delete,
+                releaseFile,
+                handoff,
+                split,
+                releaseBatchFailed,
+                zeroRecords,
+                releaseBatchZero,
+                nameRecord,
+                convertToJson,
+                multiply,
+                simulatedWrite,
+                putOut,
+                releaseOk,
+                releaseFailed,
+                deadLetter));
+    if (deleteWritten) {
+      Processor deleteOut = deleteFile(nifi, groupId, "DeleteFile-out" + suffix, BYTE_BUDGET_OUT_DIR);
+      Processor deleteDead = deleteFile(nifi, groupId, "DeleteFile-dead" + suffix, BYTE_BUDGET_DEAD_DIR);
+      nifi.connect(groupId, releaseOk, deleteOut, List.of("success"), plain);
+      nifi.connect(groupId, deadLetter, deleteDead, List.of("success"), noBackPressure);
+      place(nifi, deleteOut, 12, 0);
+      place(nifi, deleteDead, 7, 2);
+      processors.add(deleteOut);
+      processors.add(deleteDead);
+    }
+    return processors;
+  }
+
+  /**
+   * DeleteFile for the file that PutFile wrote to this directory (the FlowFile's {@code filename}). The directory is
+   * an expression because DeleteFile checks that a plain path exists when the flow is validated, and PutFile only
+   * creates it with the first file. A failed delete leaves the file and is logged; the record is done either way.
+   */
+  private static Processor deleteFile(NiFiClient nifi, String groupId, String name, String directory) {
+    return nifi.createProcessor(
+        groupId,
+        DELETE_FILE,
+        name,
+        Map.of("Directory Path", "${literal('" + directory + "')}"),
+        List.of("success", "not found", "failure"),
+        "0 sec");
   }
 
   /**

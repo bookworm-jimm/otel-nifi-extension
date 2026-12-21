@@ -27,7 +27,8 @@ import redis.clients.jedis.Jedis;
  *   <li>the file and record budgets are never exceeded by more than the one file that was admitted
  *       while they still had room, and they do fill up (the gates hold files back)
  *   <li>every record, failed or not, ends in the output or the dead letter directory, and the
- *       corrupt file in the dead letter directory; the empty file produces nothing
+ *       corrupt file in the dead letter directory; the empty file produces nothing. The flow deletes each written
+ *       file at its end, so both directories are empty afterwards
  *   <li>the records that are written are JSON with {@code multiplied_number}, {@code number_to_multiply}
  *       times {@link Flows#BYTE_BUDGET_MULTIPLY_BY}
  *   <li>when the flow is idle both budgets are back to zero with no lease or batch left
@@ -128,6 +129,8 @@ final class ByteBudgetChecks {
 
   private void budgetsHoldFilesBackAndEverythingIsReleased() {
     List<Sample> samples = ByteBudgetData.samples(8, batch());
+    outputFiles.clear(Flows.BYTE_BUDGET_OUT_DIR);
+    outputFiles.clear(Flows.BYTE_BUDGET_DEAD_DIR);
     Run run = execute("bound", samples, Map.of(), () -> {});
 
     long largest = largestNormal(samples);
@@ -138,13 +141,17 @@ final class ByteBudgetChecks {
     // 8 files of 200 to 400 KB do not fit into 1 MB at once
     assertThat(run.peaks.batches()).as("files in the record budget at once").isLessThan(8);
     run.assertCompleteAndReleased(samples);
+    // the flow wrote records and dead letters and deleted each one at its end
+    assertThat(outputFiles.read(Flows.BYTE_BUDGET_OUT_DIR)).as("files left in the output directory").isEmpty();
+    assertThat(outputFiles.read(Flows.BYTE_BUDGET_DEAD_DIR)).as("files left in the dead letter directory").isEmpty();
   }
 
   private void recordsAreConvertedAndMultiplied() {
     Sample file = ByteBudgetData.normal("json-" + batch() + ".avro", 300, 5);
     List<Sample> samples = List.of(file);
     outputFiles.clear(Flows.BYTE_BUDGET_OUT_DIR);
-    Run run = execute("json", samples, Map.of(), () -> {});
+    // the flow keeps what it writes, so it can be read here
+    Run run = execute("json", samples, Map.of(), Flows.WrittenFiles.KEEP, flow -> {});
 
     run.assertCompleteAndReleased(samples);
     // every record went through both steps, the failing ones too (they fail in the write step after them)
@@ -152,6 +159,8 @@ final class ByteBudgetChecks {
     assertThat(nifi.flowFilesIn(run.flow.groupId(), "Multiply" + run.suffix)).as("multiplied").isEqualTo(file.records());
 
     Map<String, String> written = outputFiles.read(Flows.BYTE_BUDGET_OUT_DIR);
+    outputFiles.clear(Flows.BYTE_BUDGET_OUT_DIR);
+    outputFiles.clear(Flows.BYTE_BUDGET_DEAD_DIR);
     Set<Long> expectedIds = new TreeSet<>();
     for (long id = 0; id < file.records(); id++) {
       if (id % 7 != 6) {
@@ -232,6 +241,7 @@ final class ByteBudgetChecks {
             "outage",
             samples,
             Map.of(),
+            Flows.WrittenFiles.DELETE,
             flow -> {
               String suffix = flow.groupName().substring("byte-budget".length());
               String releaseOk = "Release-record-ok" + suffix;
@@ -295,8 +305,9 @@ final class ByteBudgetChecks {
     }
   }
 
+  /** {@link #execute(String, List, Map, Flows.WrittenFiles, java.util.function.Consumer)} for the flow of the demo. */
   private Run execute(String label, List<Sample> samples, Map<String, String> parameters, Runnable during) {
-    return execute(label, samples, parameters, flow -> during.run());
+    return execute(label, samples, parameters, Flows.WrittenFiles.DELETE, flow -> during.run());
   }
 
   /**
@@ -304,9 +315,13 @@ final class ByteBudgetChecks {
    * handled everything and returns what the ledger did meanwhile. The flow is removed again.
    */
   private Run execute(
-      String label, List<Sample> samples, Map<String, String> parameters, java.util.function.Consumer<Flow> during) {
+      String label,
+      List<Sample> samples,
+      Map<String, String> parameters,
+      Flows.WrittenFiles writtenFiles,
+      java.util.function.Consumer<Flow> during) {
     String suffix = "-" + label + "-" + UUID.randomUUID().toString().substring(0, 4);
-    Flow flow = Flows.provisionByteBudget(nifi, suffix, objectStore);
+    Flow flow = Flows.provisionByteBudget(nifi, suffix, objectStore, writtenFiles);
     try (Sampler sampler = new Sampler(redisHost, redisPort)) {
       if (!parameters.isEmpty()) {
         nifi.updateParameters(nifi.parameterContextId(flow.groupName()), parameters);
