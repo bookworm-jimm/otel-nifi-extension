@@ -14,11 +14,11 @@ import org.testcontainers.containers.ComposeContainer;
 import org.testcontainers.containers.output.OutputFrame;
 
 /**
- * Starts docker/compose.yml (NiFi + agent + extension, S3 object store, Alloy, Tempo, Grafana) on free host ports
+ * Starts docker/compose.yml (NiFi + agent + extension, S3 object store, Alloy, Tempo, Prometheus, Grafana) on free host ports
  * and keeps the container output so it can be inspected after a failure.
  */
 final class OtelNifiStack implements AutoCloseable {
-  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "redis", "alloy", "tempo", "grafana");
+  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "redis", "alloy", "tempo", "prometheus", "grafana");
 
   private final ComposeContainer compose;
   private ObjectStore objectStore;
@@ -30,6 +30,7 @@ final class OtelNifiStack implements AutoCloseable {
   private final int kafkaPort = freePort();
   private final int redisPort = freePort();
   private final int tempoPort = freePort();
+  private final int prometheusPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
 
@@ -45,6 +46,7 @@ final class OtelNifiStack implements AutoCloseable {
                     "KAFKA_PORT", String.valueOf(kafkaPort),
                     "REDIS_PORT", String.valueOf(redisPort),
                     "TEMPO_PORT", String.valueOf(tempoPort),
+                    "PROMETHEUS_PORT", String.valueOf(prometheusPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
     for (String service : SERVICES) {
@@ -139,6 +141,10 @@ final class OtelNifiStack implements AutoCloseable {
 
   URI tempoUri() {
     return URI.create("http://localhost:" + tempoPort);
+  }
+
+  URI prometheusUri() {
+    return URI.create("http://localhost:" + prometheusPort);
   }
 
   URI grafanaUri() {

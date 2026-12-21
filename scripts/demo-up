@@ -25,7 +25,8 @@ cat <<MSG
 
 Ready.
   NiFi:     $nifi_url/nifi
-  Grafana:  ${GRAFANA_URL:-http://localhost:3000}
+  Grafana:  ${GRAFANA_URL:-http://localhost:3000}   (dashboard "NiFi processor memory": ${GRAFANA_URL:-http://localhost:3000}/d/nifi-processor-memory)
+  Prometheus: ${PROMETHEUS_URL:-http://localhost:9090}
 Generate data with: scripts/demo-load
 Watch NiFi's heap and GC with: scripts/demo-watch
 MSG
