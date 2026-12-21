@@ -265,7 +265,10 @@ final class ByteBudgetChecks {
       this.suffix = suffix;
     }
 
-    /** Every record is in the output or the dead letter directory, and the ledger is back to zero. */
+    /**
+     * Every record is in the output or the dead letter directory, the files were deleted from the bucket after the
+     * fetch, and the ledger is back to zero.
+     */
     void assertCompleteAndReleased(List<Sample> samples) {
       long records = 0;
       long failing = 0;
@@ -280,6 +283,7 @@ final class ByteBudgetChecks {
       assertThat(nifi.flowFilesIn(flow.groupId(), "PutFile-out" + suffix)).as("records written").isEqualTo(records - failing);
       assertThat(nifi.flowFilesIn(flow.groupId(), "DeadLetter" + suffix)).as("dead letters").isEqualTo(failing + corrupt);
       assertThat(nifi.queuedFlowFiles(flow.groupId())).as("queued FlowFiles").isZero();
+      assertThat(objectStore.objectCount(Flows.byteBudgetBucket(flow.groupName()))).as("objects left in the bucket").isZero();
       assertThat(peaks.minInflight()).as("lowest inflight ever seen").isGreaterThanOrEqualTo(0);
       try (Jedis redis = redis()) {
         assertThat(number(redis.get(FILE_INFLIGHT))).as("file inflight").isZero();
