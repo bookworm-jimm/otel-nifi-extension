@@ -21,7 +21,8 @@ flowchart TD
   B --> C[FetchS3]
   C -->|failure / not found| R1[ReleaseByteBudget: file]
   R1 --> DL[dead letter / log]
-  C -->|success| H[HandoffByteBudget]
+  C -->|success| D[DeleteS3Object]
+  D -->|success / failure| H[HandoffByteBudget]
   H --> S[SplitAvro]
   S -->|failure| R2[ReleaseByteBudget: batch]
   R2 --> DL
@@ -40,7 +41,7 @@ flowchart TD
 ```
 
 1. **File gate** (`AcquireByteBudget`, primary node only). Charges the file budget with `s3.length`. If the budget has no room, the FlowFile stays at the head of its FIFO queue and the processor yields.
-2. **FetchS3.** Only admitted files are fetched.
+2. **FetchS3, then DeleteS3Object.** Only admitted files are fetched. Once the file is in NiFi it is deleted from the bucket. ListS3 lists the whole bucket every run, so without the delete its cost grows with every file that went through. The delete failing does not stop the file: its failure goes to the handoff as well.
 3. **Handoff** (`HandoffByteBudget`). One Redis script checks the record budget. If it has room, in the same step it releases the file charge and charges `ceil(file bytes x multiplier)` to the record budget, as one batch for the file. If it has no room, nothing changes, and the file stays charged to the file budget and waits.
 4. **SplitAvro.** Children inherit the file's `budget.*` attributes and get `fragment.count`.
 5. **Per-record processing and the write.** In the test flow (`byte-budget` in `Flows.java`): `ConvertRecord` (`AvroReader` to `JsonRecordSetWriter`) converts each record to JSON, then `JoltTransformJSON` (Modify - Overwrite) adds `multiplied_number`, the record's `number_to_multiply` times 7. Both send failures to `ReleaseByteBudget(record)`. The record bytes are released only after these steps and the write.
@@ -54,7 +55,7 @@ flowchart TD
 | `HandoffByteBudget` | Atomic file-to-record swap and record gate. Sets `budget.record.id` and `budget.record.total`. |
 | `ReleaseByteBudget` | Mode `file`, `record` (one record's share) or `batch` (whole batch). |
 | `RouteOnAttribute` (stock) | Detects zero-record files with `${fragment.count:equals(0)}`. |
-| `SplitAvro`, `FetchS3`, `ListS3` (stock) | Unchanged. |
+| `SplitAvro`, `FetchS3`, `DeleteS3Object`, `ListS3` (stock) | Unchanged. ListS3 runs every 15 seconds. |
 
 ### Settings (NiFi, not Redis)
 `file.limit.bytes` = 1 GiB, `record.limit.bytes` = 1 GiB, `record.bytes.multiplier` = 1.0, `lease.ttl` = 2 h. Bind the first three to parameters in one Parameter Context. NiFi cannot edit a service property while the service is enabled. When you change a parameter value, NiFi stops and restarts the components that use it, so expect a short pause. Queues and the Redis ledger are untouched.
@@ -73,6 +74,7 @@ The multiplier scales the file size into the record charge. Raise it for compres
 | Budget has no room at a gate | Roll back (no penalty) and yield. The FlowFile stays at the head of its queue. No retry relationship. |
 | Redis unreachable, anywhere | Every processor rolls back and yields. Nothing is dropped or routed on. Everything resumes when Redis returns. Accepted because the rest of the system needs Redis too. |
 | FetchS3 fails or the object is missing | `ReleaseByteBudget(file)` first, then dead letter. The record budget was never charged. |
+| DeleteS3Object fails | The data is already in NiFi, so the file carries on to the handoff. The object stays in the bucket (the processor logs the error) and ListS3 does not list it again, because it tracks timestamps. |
 | `SplitAvro` fails (corrupt Avro) | `ReleaseByteBudget(batch)` drops the whole record charge, then dead letter. |
 | File has no records | `original` arrives with `fragment.count` = 0. The route drops the batch. |
 | One record fails on any path | `ReleaseByteBudget(record)` runs first, then the dead letter. Other records of the file are unaffected. The batch is gone when the last record releases. |

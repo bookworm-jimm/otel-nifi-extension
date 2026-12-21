@@ -115,6 +115,7 @@ final class Flows {
   private static final String LIST_FILE = "org.apache.nifi.processors.standard.ListFile";
   private static final String LIST_S3 = "org.apache.nifi.processors.aws.s3.ListS3";
   private static final String FETCH_S3 = "org.apache.nifi.processors.aws.s3.FetchS3Object";
+  private static final String DELETE_S3 = "org.apache.nifi.processors.aws.s3.DeleteS3Object";
   private static final String KAFKA_CONNECTION = "org.apache.nifi.kafka.service.Kafka3ConnectionService";
   private static final String CONSUME_KAFKA = "org.apache.nifi.kafka.processors.ConsumeKafka";
   private static final String PUBLISH_KAFKA = "org.apache.nifi.kafka.processors.PublishKafka";
@@ -159,7 +160,7 @@ final class Flows {
   private Flows() {}
 
   /**
-   * The {@code byte-budget} flow. Its ListS3 starts at once and lists its bucket every second, and ListS3 fails
+   * The {@code byte-budget} flow. Its ListS3 starts at once and lists its bucket every 15 seconds, and ListS3 fails
    * while the bucket is missing, so the bucket is created first.
    */
   static Flow provisionByteBudget(NiFiClient nifi, String suffix, ObjectStore objectStore) {
@@ -326,11 +327,14 @@ final class Flows {
    * #BYTE_BUDGET_REDIS_DATABASE}; its limits and the multiplier are parameters of a parameter context named after
    * the group.
    *
-   * ListS3 runs continuously (every second) and lists the files that {@link #send} stores in the bucket. On the
-   * canvas the main path runs left to right in the top row and the failure and side paths go down:
+   * ListS3 runs continuously (every 15 seconds) and lists the files that {@link #send} stores in the bucket. Each
+   * file is deleted from the bucket right after it is fetched, so the listing does not grow with the files that
+   * went through (ListS3 lists the whole bucket every time). On the canvas the main path runs left to right in the
+   * top row and the failure and side paths go down:
    *
    * <pre>
-   * ListS3 -> Acquire(file) -> FetchS3Object -> Handoff -> SplitAvro
+   * ListS3 -> Acquire(file) -> FetchS3Object -> DeleteS3Object -> Handoff -> SplitAvro
+   *   DeleteS3Object failure -> Handoff   (the data is in NiFi: a failed cleanup does not stop the file)
    *   FetchS3Object failure -> Release(file) -> DeadLetter
    *   SplitAvro failure     -> Release(batch) -> DeadLetter
    *   SplitAvro original    -> ZeroRecords?  -> Release(batch)
@@ -397,12 +401,15 @@ final class Flows {
             "Use Path Style Access", "true");
     Map<String, String> service = Map.of("Byte Budget Service", budget);
 
-    Processor list = nifi.createProcessor(groupId, LIST_S3, "ListS3" + suffix, s3, List.of(), "1 sec");
+    Processor list = nifi.createProcessor(groupId, LIST_S3, "ListS3" + suffix, s3, List.of(), "15 sec");
     Processor acquire =
         nifi.createProcessor(
             groupId, ACQUIRE_BUDGET, "Acquire-file" + suffix, service, List.of("failure"), "0 sec");
     Processor fetch =
         nifi.createProcessor(groupId, FETCH_S3, "FetchS3" + suffix, s3, List.of(), "0 sec");
+    // the file is in NiFi now: remove it from the bucket. Failure leaves it there and the file carries on.
+    Processor delete =
+        nifi.createProcessor(groupId, DELETE_S3, "DeleteS3" + suffix, s3, List.of(), "0 sec");
     Processor releaseFile = release(nifi, groupId, "Release-file" + suffix, budget, "file", List.of());
     Processor handoff =
         nifi.createProcessor(
@@ -487,7 +494,8 @@ final class Flows {
     Map<String, Object> plain = Map.of();
     nifi.connect(groupId, list, acquire, List.of("success"), fifo);
     nifi.connect(groupId, acquire, fetch, List.of("success"), plain);
-    nifi.connect(groupId, fetch, handoff, List.of("success"), fifo);
+    nifi.connect(groupId, fetch, delete, List.of("success"), plain);
+    nifi.connect(groupId, delete, handoff, List.of("success", "failure"), fifo);
     nifi.connect(groupId, fetch, releaseFile, List.of("failure"), noBackPressure);
     nifi.connect(groupId, releaseFile, deadLetter, List.of("success"), noBackPressure);
     nifi.connect(groupId, handoff, split, List.of("success"), plain);
@@ -511,25 +519,27 @@ final class Flows {
     place(nifi, list, 0, 0);
     place(nifi, acquire, 1, 0);
     place(nifi, fetch, 2, 0);
-    place(nifi, handoff, 3, 0);
-    place(nifi, split, 4, 0);
-    place(nifi, nameRecord, 5, 0);
-    place(nifi, convertToJson, 6, 0);
-    place(nifi, multiply, 7, 0);
-    place(nifi, simulatedWrite, 8, 0);
-    place(nifi, putOut, 9, 0);
-    place(nifi, releaseOk, 10, 0);
+    place(nifi, delete, 3, 0);
+    place(nifi, handoff, 4, 0);
+    place(nifi, split, 5, 0);
+    place(nifi, nameRecord, 6, 0);
+    place(nifi, convertToJson, 7, 0);
+    place(nifi, multiply, 8, 0);
+    place(nifi, simulatedWrite, 9, 0);
+    place(nifi, putOut, 10, 0);
+    place(nifi, releaseOk, 11, 0);
     // failures: fetch, split, and the record steps (convert, multiply, write) each release and go down
     place(nifi, releaseFile, 2, 1);
-    place(nifi, releaseBatchFailed, 4, 1);
-    place(nifi, zeroRecords, 5, 1);
-    place(nifi, releaseBatchZero, 6, 1);
-    place(nifi, releaseFailed, 7.5, 1);
-    place(nifi, deadLetter, 5, 2);
+    place(nifi, releaseBatchFailed, 5, 1);
+    place(nifi, zeroRecords, 6, 1);
+    place(nifi, releaseBatchZero, 7, 1);
+    place(nifi, releaseFailed, 8.5, 1);
+    place(nifi, deadLetter, 6, 2);
     return List.of(
         list,
         acquire,
         fetch,
+        delete,
         releaseFile,
         handoff,
         split,

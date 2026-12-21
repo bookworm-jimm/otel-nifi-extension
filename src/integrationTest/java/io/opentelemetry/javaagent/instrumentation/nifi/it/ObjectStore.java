@@ -57,6 +57,11 @@ final class ObjectStore implements AutoCloseable {
         RequestBody.fromString(content));
   }
 
+  /** The number of objects in the bucket (the first 1000 at most). */
+  int objectCount(String bucket) {
+    return s3.listObjectsV2(ListObjectsV2Request.builder().bucket(bucket).build()).contents().size();
+  }
+
   /** Deletes the objects of the bucket and the bucket itself, if it exists. */
   void deleteBucketWithObjects(String bucket) {
     try {
