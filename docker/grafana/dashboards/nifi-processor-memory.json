@@ -381,6 +381,61 @@
           "values": false
         }
       }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Input bucket objects",
+      "description": "Objects in the S3 bucket that the byte-budget flow lists (byte-budget). The flow deletes each object right after the fetch, so this is the backlog that waits for the file gate. The object store counts objects in a background scan: the count is about a minute behind.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(minio_bucket_usage_object_total{bucket=\"byte-budget\"})",
+          "legendFormat": "objects",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }

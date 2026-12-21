@@ -84,7 +84,8 @@ processor's **name** on the canvas
 `docker/compose.yml` starts Apache NiFi 2.12.0 (served over plain HTTP, see the compose file) with the agent and this extension, an S3-compatible object store, Apache Kafka, plus
 Grafana Alloy, Tempo, Prometheus and Grafana. Spans go NiFi -> Alloy -> Tempo, and you explore them in Grafana
 (Explore > Tempo). Metrics go NiFi -> Alloy -> Prometheus (OTLP, every 5 s); the Grafana dashboard "NiFi processor
-memory" shows the heap allocation of each processor next to the JVM heap and GC time.
+memory" shows the heap allocation of each processor next to the JVM heap and GC time, and the object count of the
+byte-budget flow's input bucket (scraped from the object store, about a minute behind).
 
 ```bash
 ./gradlew stageDockerAssets

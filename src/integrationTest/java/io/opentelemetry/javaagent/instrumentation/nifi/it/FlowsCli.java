@@ -60,7 +60,9 @@ public final class FlowsCli {
         byte-budget  ListS3 -> gate -> FetchS3Object -> handoff -> SplitAvro -> per-record steps -> releases, with the
                      file and record byte budgets in Redis (docs/byte-budget-flow-control.md); ListS3 runs
                      continuously; `send` stores N Avro files (200 to 400 records of about 1 KB each), one empty and
-                     one corrupt file in its bucket for ListS3 to pick up
+                     one corrupt file in its bucket for ListS3 to pick up. Records are written to /tmp/byte-budget/out
+                     and failed ones to /tmp/byte-budget/dead in the NiFi container; each file is deleted again at the
+                     end of the flow
 
       Flows that start with GenerateFlowFile, ListFile or ListS3 only produce data when you `send`, except the
       byte-budget flow, which lists its bucket all the time.
@@ -102,7 +104,7 @@ public final class FlowsCli {
             Flow flow;
             if (name.equals("byte-budget")) {
               try (ObjectStore objectStore = new ObjectStore(URI.create(env("S3_URL", "http://localhost:9000")))) {
-                flow = Flows.provisionByteBudget(nifi, "", objectStore);
+                flow = Flows.provisionByteBudget(nifi, "", objectStore, Flows.WrittenFiles.DELETE);
               }
             } else {
               flow = Flows.provision(nifi, name, "");

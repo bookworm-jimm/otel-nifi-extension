@@ -1,4 +1,14 @@
-# Nothing is scraped: the OpenTelemetry metrics of NiFi arrive over OTLP (Alloy -> /api/v1/otlp, enabled by
+# NiFi is not scraped: its OpenTelemetry metrics arrive over OTLP (Alloy -> /api/v1/otlp, enabled by
 # --web.enable-otlp-receiver in docker/compose.yml).
 global:
   scrape_interval: 15s
+
+# The object store's bucket usage (object count per bucket), for the dashboard. The store counts objects in a
+# background scan, so the numbers lag about a minute behind. MINIO_PROMETHEUS_AUTH_TYPE=public in docker/compose.yml
+# lets this endpoint answer without a token.
+scrape_configs:
+  - job_name: object-store
+    # v2, not v3: v3 leaves an empty bucket out and keeps reporting deleted ones for a while
+    metrics_path: /minio/v2/metrics/bucket
+    static_configs:
+      - targets: ["minio:9000"]
