@@ -18,14 +18,16 @@ import org.testcontainers.containers.output.OutputFrame;
  * and keeps the container output so it can be inspected after a failure.
  */
 final class OtelNifiStack implements AutoCloseable {
-  private static final List<String> SERVICES = List.of("nifi", "minio", "alloy", "tempo", "grafana");
+  private static final List<String> SERVICES = List.of("nifi", "minio", "kafka", "alloy", "tempo", "grafana");
 
   private final ComposeContainer compose;
   private ObjectStore objectStore;
+  private KafkaBroker kafka;
   private final Map<String, List<String>> logs = new java.util.LinkedHashMap<>();
   private final int nifiPort = freePort();
   private final int listenHttpPort = freePort();
   private final int s3Port = freePort();
+  private final int kafkaPort = freePort();
   private final int tempoPort = freePort();
   private final int grafanaPort = freePort();
   private final int alloyUiPort = freePort();
@@ -39,6 +41,7 @@ final class OtelNifiStack implements AutoCloseable {
                     "NIFI_PORT", String.valueOf(nifiPort),
                     "LISTEN_HTTP_PORT", String.valueOf(listenHttpPort),
                     "S3_PORT", String.valueOf(s3Port),
+                    "KAFKA_PORT", String.valueOf(kafkaPort),
                     "TEMPO_PORT", String.valueOf(tempoPort),
                     "GRAFANA_PORT", String.valueOf(grafanaPort),
                     "ALLOY_UI_PORT", String.valueOf(alloyUiPort)));
@@ -70,6 +73,14 @@ final class OtelNifiStack implements AutoCloseable {
     return objectStore;
   }
 
+  /** Client for the Kafka broker. */
+  synchronized KafkaBroker kafka() {
+    if (kafka == null) {
+      kafka = new KafkaBroker("localhost:" + kafkaPort);
+    }
+    return kafka;
+  }
+
   URI tempoUri() {
     return URI.create("http://localhost:" + tempoPort);
   }
@@ -95,6 +106,9 @@ final class OtelNifiStack implements AutoCloseable {
   public synchronized void close() {
     if (objectStore != null) {
       objectStore.close();
+    }
+    if (kafka != null) {
+      kafka.close();
     }
     compose.stop();
   }

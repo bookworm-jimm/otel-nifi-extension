@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 /**
- * Runs NiFi 1.22 with the OpenTelemetry Java agent and this extension, as described in README.md
+ * Runs NiFi 2.12.0 with the OpenTelemetry Java agent and this extension, as described in README.md
  * (see docker/nifi/bootstrap-otel.conf for the extension options used here), runs the flows from
  * {@link Flows} and checks the resulting spans in Tempo.
  */
@@ -74,7 +74,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "chain", suffix);
     List<Span> spans;
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
       spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -110,7 +110,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "no-otel", suffix);
     List<Span> spans;
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
       spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -129,7 +129,7 @@ class NiFiTracingIT {
     String suffix = suffix();
     Flow flow = Flows.provision(nifi, "chain", suffix);
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
       // the extension logs its settings when the first flow file is handled
       await("extension config log line")
           .atMost(Duration.ofMinutes(1))
@@ -157,7 +157,7 @@ class NiFiTracingIT {
     Flow flow = Flows.provision(nifi, "listen-http", suffix);
     List<Span> spans;
     try {
-      String traceId = Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore()).get(0);
+      String traceId = Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka()).get(0);
       spans = awaitSpans(traceId, spansFor("Log" + suffix));
     } finally {
       Flows.stop(nifi, flow);
@@ -180,7 +180,7 @@ class NiFiTracingIT {
     String suffix = suffix();
     Flow flow = Flows.provision(nifi, "split", suffix);
     try {
-      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
       String generateComponent = "Generate" + suffix;
       String splitComponent = "Split" + suffix;
       AtomicReference<List<Span>> linked = new AtomicReference<>();
@@ -238,8 +238,8 @@ class NiFiTracingIT {
     List<Span> listed;
     List<Span> generated;
     try {
-      Flows.send(nifi, external, 1, stack.listenHttpUri(), stack.objectStore());
-      Flows.send(nifi, chain, 1, stack.listenHttpUri(), stack.objectStore());
+      Flows.send(nifi, external, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
+      Flows.send(nifi, chain, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
       listed = awaitTrace("ListFile" + suffix, spansFor("ListFile" + suffix, "Log" + suffix));
       generated =
           awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Update" + suffix, "Log" + suffix));
@@ -319,6 +319,162 @@ class NiFiTracingIT {
     } finally {
       Flows.stop(nifi, flow);
     }
+  }
+
+  /**
+   * Kafka, consuming, one producer: the producer put {@code traceparent} and {@code tracestate} into the headers of
+   * the record. ConsumeKafka's flow file span continues that trace, and so does everything after it.
+   */
+  @Test
+  void kafkaConsumeContinuesTheTraceOfTheProducerFromTheRecordHeaders() {
+    String suffix = suffix();
+    List<Flows.SentRecord> sent = Flows.sendRecords(stack.kafka(), Flows.kafkaTopic(suffix), 1, true);
+    Flow flow = Flows.provision(nifi, "kafka-consume", suffix);
+    List<Span> spans;
+    try {
+      spans = awaitTrace("Consume" + suffix, spansFor("Consume" + suffix, "Log" + suffix));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    Flows.SentRecord record = sent.get(0);
+    Span consumed = byComponent(spans, "Consume" + suffix);
+    assertThat(consumed.attributes()).containsEntry("nifi.component.type", "ConsumeKafka");
+    assertThat(consumed.traceId()).as("trace of the ConsumeKafka span").isEqualTo(record.traceId());
+    assertThat(consumed.parentSpanId()).isEqualTo(record.spanId());
+    assertThat(consumed.traceState()).isEqualTo(record.traceState());
+    assertThat(consumed.links()).isEmpty();
+    assertThat(byComponent(spans, "Log" + suffix).parentSpanId()).isEqualTo(consumed.spanId());
+  }
+
+  /**
+   * Kafka, consuming, several producers: three records from three different traces are written into one flow file
+   * (Processing Strategy DEMARCATOR, with a Header Name Pattern that does not match the trace headers: NiFi merges
+   * records unless their headers that match the pattern differ, and with no pattern every header counts, so the
+   * records of different traces would stay in separate flow files). A span cannot have three parents, so it starts a
+   * trace of its own and links to the context of each record.
+   */
+  @Test
+  void kafkaConsumeOfRecordsFromSeveralTracesIntoOneFlowFileLinksToEachOfThem() {
+    String suffix = suffix();
+    // the records are in the topic before the consumer starts, so one poll returns all three
+    List<Flows.SentRecord> sent = Flows.sendRecords(stack.kafka(), Flows.kafkaTopic(suffix), 3, true);
+    Flow flow = Flows.provision(nifi, "kafka-consume-batch", suffix);
+    List<Span> spans;
+    try {
+      spans = awaitTrace("Consume" + suffix, spansFor("Consume" + suffix, "Log" + suffix));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    Span consumed = byComponent(spans, "Consume" + suffix);
+    assertThat(consumed.attributes()).containsEntry("nifi.component.type", "ConsumeKafka");
+    assertThat(consumed.parentSpanId()).isEmpty();
+    assertThat(sent).noneMatch(record -> record.traceId().equals(consumed.traceId()));
+    assertThat(consumed.links())
+        .containsExactlyInAnyOrderElementsOf(
+            sent.stream().map(record -> new TempoClient.Link(record.traceId(), record.spanId())).toList());
+    assertThat(byComponent(spans, "Log" + suffix).parentSpanId()).isEqualTo(consumed.spanId());
+  }
+
+  /**
+   * Kafka, consuming, control: a record without trace context gives a trace of its own, as for any other processor.
+   * This works without the Kafka instrumentation; it shows that the Kafka flow itself runs.
+   */
+  @Test
+  void kafkaConsumeOfARecordWithoutTraceContextStartsANewTrace() {
+    String suffix = suffix();
+    Flows.sendRecords(stack.kafka(), Flows.kafkaTopic(suffix), 1, false);
+    Flow flow = Flows.provision(nifi, "kafka-consume", suffix);
+    List<Span> spans;
+    try {
+      spans = awaitTrace("Consume" + suffix, spansFor("Consume" + suffix, "Log" + suffix));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    Span consumed = byComponent(spans, "Consume" + suffix);
+    assertThat(consumed.attributes()).containsEntry("nifi.component.type", "ConsumeKafka");
+    assertThat(consumed.parentSpanId()).isEmpty();
+    assertThat(consumed.links()).isEmpty();
+    assertThat(byComponent(spans, "Log" + suffix).parentSpanId()).isEqualTo(consumed.spanId());
+  }
+
+  /**
+   * Kafka, publishing: the record that PublishKafka writes carries the flow's trace in its {@code traceparent} header,
+   * and the producer's span is a span of that trace below the first processor.
+   */
+  @Test
+  void kafkaPublishPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders() {
+    String suffix = suffix();
+    String topic = Flows.kafkaTopic(suffix);
+    stack.kafka().createTopic(topic);
+    Flow flow = Flows.provision(nifi, "kafka-publish", suffix);
+    List<Span> spans;
+    List<KafkaBroker.Message> published;
+    try {
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
+      spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Publish" + suffix, "Log" + suffix));
+      published = stack.kafka().read(topic, 1, Duration.ofSeconds(60));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    Span generated = byComponent(spans, "Generate" + suffix);
+    assertThat(byComponent(spans, "Publish" + suffix).attributes())
+        .containsEntry("nifi.component.type", "PublishKafka");
+    assertThat(published).as("records published to " + topic).hasSize(1);
+    String traceparent = published.get(0).headers().get("traceparent");
+    assertThat(traceparent).as("traceparent header of the published record").isNotNull();
+    String[] parts = traceparent.split("-");
+    assertThat(parts[1]).as("trace id in the traceparent header").isEqualTo(generated.traceId());
+
+    // the span the producer started is in the flow's trace, below the first processor
+    String producerSpanId = parts[2];
+    List<Span> trace =
+        awaitSpans(
+            generated.traceId(),
+            all -> all.stream().anyMatch(span -> span.spanId().equals(producerSpanId)));
+    Span producer = trace.stream().filter(span -> span.spanId().equals(producerSpanId)).findFirst().orElseThrow();
+    assertThat(isDescendant(producer, generated, trace)).isTrue();
+  }
+
+  /**
+   * Kafka, publishing from a processor that has no span of its own (named with NoOTEL, README "Tags Options"): nothing
+   * is current while it publishes, so the context the flow file carries is the only source. The record must still
+   * carry the flow's trace, and the producer's span must be a child of the span of the processor before it.
+   */
+  @Test
+  void kafkaPublishFromAProcessorWithoutASpanStillPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders() {
+    String suffix = suffix();
+    String topic = Flows.kafkaTopic(suffix);
+    stack.kafka().createTopic(topic);
+    Flow flow = Flows.provision(nifi, "kafka-publish-no-otel", suffix);
+    List<Span> spans;
+    List<KafkaBroker.Message> published;
+    try {
+      Flows.send(nifi, flow, 1, stack.listenHttpUri(), stack.objectStore(), stack.kafka());
+      spans = awaitTrace("Generate" + suffix, spansFor("Generate" + suffix, "Log" + suffix));
+      published = stack.kafka().read(topic, 1, Duration.ofSeconds(60));
+    } finally {
+      Flows.stop(nifi, flow);
+    }
+
+    Span generated = byComponent(spans, "Generate" + suffix);
+    assertThat(spans).noneMatch(span -> "Publish-NoOTEL".concat(suffix).equals(span.attributes().get("nifi.component.name")));
+    assertThat(published).as("records published to " + topic).hasSize(1);
+    String traceparent = published.get(0).headers().get("traceparent");
+    assertThat(traceparent).as("traceparent header of the published record").isNotNull();
+    String[] parts = traceparent.split("-");
+    assertThat(parts[1]).as("trace id in the traceparent header").isEqualTo(generated.traceId());
+
+    String producerSpanId = parts[2];
+    List<Span> trace =
+        awaitSpans(
+            generated.traceId(),
+            all -> all.stream().anyMatch(span -> span.spanId().equals(producerSpanId)));
+    Span producer = trace.stream().filter(span -> span.spanId().equals(producerSpanId)).findFirst().orElseThrow();
+    assertThat(producer.parentSpanId()).isEqualTo(generated.spanId());
   }
 
   private static List<Span> componentSpans(List<Span> spans, String componentName) {
