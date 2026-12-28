@@ -1,0 +1,106 @@
+# Builds the extension JAR and scans it with Trivy. Reusable: called by ci.yml and release.yml.
+#
+# Third-party actions are pinned to full commit SHAs (the version is in the comment), because tags can be moved.
+# The Trivy GitHub Action is not used at all: its tags were hijacked in March 2026
+# (https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23). Trivy runs from its container
+# image, pinned by digest.
+name: Build and scan
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (needs >= 6.0.3: SHA-256 repository)
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # Also validates the Gradle wrapper JAR. 'basic' caching is free for all repositories, public or private.
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: Build
+        run: ./gradlew build
+
+      - name: Collect the extension JAR
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          jars=(build/libs/otel-nifi-extension-*-all.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one build/libs/otel-nifi-extension-*-all.jar, found ${#jars[@]}"
+            exit 1
+          fi
+          mkdir dist
+          cp "${jars[0]}" dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-jar
+          path: dist/*.jar
+          if-no-files-found: error
+
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      # Trivy v0.77.0 (immutable release). The digest, not the tag, decides what runs.
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extension-jar
+          path: dist
+
+      # 'rootfs', not 'fs': 'trivy fs' skips JAR files, finds nothing, and reports "clean".
+      # The report is informational: --exit-code 0 never fails the build because of findings.
+      - name: Scan the JAR
+        run: |
+          set -euo pipefail
+          mkdir -p report "$RUNNER_TEMP/trivy-cache"
+          trivy() {
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -e TRIVY_CACHE_DIR=/cache \
+              -v "$RUNNER_TEMP/trivy-cache:/cache" \
+              -v "$PWD/dist:/scan:ro" \
+              -v "$PWD/report:/report" \
+              "$TRIVY_IMAGE" "$@"
+          }
+          options=(rootfs --scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --list-all-pkgs)
+          trivy "${options[@]}" --format json  --output /report/trivy-report.json /scan
+          trivy "${options[@]}" --format table --output /report/trivy-report.txt  /scan
+
+          # Make sure Trivy really looked into the JAR. An empty result would look the same as a clean one.
+          if ! jq -e '[.Results[]? | select(.Class == "lang-pkgs")] | length > 0' report/trivy-report.json > /dev/null; then
+            echo "::error::Trivy found no Java packages in the JAR: the scan did not cover it."
+            exit 1
+          fi
+
+          high=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' report/trivy-report.json)
+          critical=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' report/trivy-report.json)
+          {
+            echo "### Trivy: HIGH and CRITICAL vulnerabilities in $(ls dist)"
+            echo
+            echo "**CRITICAL: $critical, HIGH: $high** (full report: artifact \`trivy-report\`)"
+            echo
+            echo '```'
+            cat report/trivy-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: report/trivy-report.*
+          if-no-files-found: error

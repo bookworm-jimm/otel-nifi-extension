@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Provision small NiFi flows and send test data to them, against the docker/compose.yml stack.
+# Run `scripts/nifi-flows help` for the commands.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Gradle (on Java 25) prints native-access warnings on stderr; drop only those.
+./gradlew -q --console=plain flowsClasspath 2> >(grep -v '^WARNING' >&2)
+exec java -cp "$(cat build/flows.classpath)" \
+  io.opentelemetry.javaagent.instrumentation.nifi.it.FlowsCli "$@"

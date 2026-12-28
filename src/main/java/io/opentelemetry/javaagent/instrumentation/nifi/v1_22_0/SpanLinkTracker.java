@@ -2,17 +2,19 @@ package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
 
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
-import io.opentelemetry.instrumentation.api.util.VirtualField;
 
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
 public class SpanLinkTracker {
-    private static final VirtualField<Span, Set<SpanContext>> spanLinkMap =
-            VirtualField.find(Span.class, Set.class);
+    // Not a VirtualField: Span is an OpenTelemetry API type that the agent itself uses, and the
+    // agent cannot add a field to it ("VirtualField not found" at runtime).
+    private static final Map<Span, Set<SpanContext>> spanLinkMap =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static final Logger logger = Logger.getLogger(SpanLinkTracker.class.getName());
 
@@ -24,11 +26,7 @@ public class SpanLinkTracker {
             return;
         }
 
-        Set<SpanContext> links = spanLinkMap.get(span);
-        if (links == null) {
-            links = ConcurrentHashMap.newKeySet();
-            spanLinkMap.set(span, links);
-        }
+        Set<SpanContext> links = spanLinkMap.computeIfAbsent(span, key -> ConcurrentHashMap.newKeySet());
 
         if (links.add(linkContext)) {
             span.addLink(linkContext);
