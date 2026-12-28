@@ -4,6 +4,19 @@
 
 This extension aims to add OpenTelemetry traces to a NiFi deployment
 
+## NiFi version compatibility
+
+Each release line of this extension supports one version of Apache NiFi. Choose the extension version by your NiFi version:
+
+| Extension version | Supported NiFi version | Java bytecode | Notes                                                                 |
+|-------------------|------------------------|---------------|-----------------------------------------------------------------------|
+| `1.4.1`           | 1.22.0                 | 8             | **The last version that supports NiFi 1.x.**                          |
+| `2.0.X`           | 2.12.0                 | 21            | Every 2.0.X release supports NiFi 2.12.0. NiFi 1.x is not supported.  |
+| `2.1.X` (future)  | a later NiFi 2.X       | not decided   | Will be started when a later NiFi 2.X version needs to be supported.  |
+
+- The extension may work with other NiFi versions, but only the versions in the table are supported.
+- One release never supports two versions of the NiFi API at the same time.
+
 
 ## Build and add extensions
 

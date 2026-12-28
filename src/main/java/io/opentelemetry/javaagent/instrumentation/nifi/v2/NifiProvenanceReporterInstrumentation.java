@@ -1,4 +1,4 @@
-package io.opentelemetry.javaagent.instrumentation.nifi.v2_12_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2;
 
 import io.opentelemetry.javaagent.extension.instrumentation.TypeInstrumentation;
 import io.opentelemetry.javaagent.extension.instrumentation.TypeTransformer;

@@ -2,12 +2,12 @@
 
 ## 2.0.0
 
-For Apache NiFi 2.12.0 and later (Java 21). Changes from
+For Apache NiFi 2.12.0 (Java 21), which all 2.0.X releases support. Changes from
 [#2](https://github.com/bookworm-jimm/otel-nifi-extension/pull/2).
 
 ### Breaking
 
-- NiFi 1.x is not supported any more. Use 1.4.1 for NiFi 1.22.0.
+- NiFi 1.x is not supported any more. 1.4.1 is the last version that supports it (NiFi 1.22.0).
 - The JAR contains Java 21 bytecode (before: Java 8).
 
 ### Changed

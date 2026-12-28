@@ -7,6 +7,25 @@ Tracking work and notes for modernizing this fork of otel-nifi-extension.
 - Java 25, Gradle 9.9.4.
 - OpenTelemetry Java Agent and SDK dependencies are at the latest versions.
 
+## Supported NiFi versions
+
+| Extension version | NiFi version | Notes |
+|---|---|---|
+| `1.4.1` | 1.22.0 | The last version that supports NiFi 1.x. |
+| `2.0.X` | 2.12.0 | Supported for the duration of the 2.0.X releases. |
+| `2.1.X` (future) | a later NiFi 2.X | Started when we need to support a later NiFi 2.X version. |
+
+- **2.0.X stays on NiFi 2.12.0.** `versions.nifi` in `build.gradle` and the image in `docker/compose.yml` do not change in
+  a 2.0.X release.
+- **A later NiFi 2.X version means a new minor version** (2.1.X, then 2.2.X, ...): change `versions.nifi`, the compose
+  image, the tables here and in `README.md`, and check the Jackson override (see "Latest scan result").
+- **The package is `...instrumentation.nifi.v2`, not `v2_12_0`:** the NiFi API should have no breaking changes within 2.X, so
+  the package names only the major version and stays the same when `versions.nifi` changes.
+- **One NiFi API version at a time.** If a NiFi 2.X version does make a breaking change, the code moves to the new API in a
+  new minor version. There will be no second package or build that supports two API versions side by side.
+- Muzzle checks `[versions.nifi,)`, so it also covers NiFi releases newer than the supported one. That is an early warning
+  for breaking changes, not a promise of support.
+
 ## Done
 
 - Replaced `io.opentelemetry.javaagent.bootstrap.internal.AgentInstrumentationConfig` (gone from the
@@ -14,11 +33,10 @@ Tracking work and notes for modernizing this fork of otel-nifi-extension.
   `DeclarativeConfigUtil.getInstrumentationConfig(GlobalOpenTelemetry.get(), "nifi")` and
   `getScalarList(...)`. See "Configuration options" below.
 
-## Goal: prove the library works as is
+## First goal (done, 1.4.1): prove the library works as is
 
-Before upgrading to Apache NiFi 2.12.0 (later, not now), show that the extension, as documented in
-`README.md`, creates OpenTelemetry spans for NiFi processors on the NiFi version it targets
-(1.22.0). No large changes to the library until this is proven.
+Before upgrading to Apache NiFi 2.12.0, show that the extension, as documented in `README.md`, creates OpenTelemetry
+spans for NiFi processors on the NiFi version it targeted then (1.22.0). Released as 1.4.1.
 
 ## Test stack (`docker/`)
 
@@ -26,9 +44,9 @@ Before upgrading to Apache NiFi 2.12.0 (later, not now), show that the extension
 
 | Service | Image | Role |
 |---|---|---|
-| `nifi` | `apache/nifi:2.12.0` (Java 21; `1.22.0`, Java 11, on `develop`) | Runs with the agent and this extension. HTTP on 8080, no authentication (the 2.x image is patched to serve HTTP, see the compose file). |
+| `nifi` | `apache/nifi:2.12.0` (Java 21; `1.22.0`, Java 11, in 1.4.1) | Runs with the agent and this extension. HTTP on 8080, no authentication (the 2.x image is patched to serve HTTP, see the compose file). |
 | `minio` | `pgsty/silo:RELEASE.2026-09-16T00-00-00Z` | S3-compatible object store for ListS3/FetchS3Object. Credentials `test-access-key`/`test-secret-key`, data in tmpfs. NiFi reaches it at `http://minio:9000`; host port 9000 (`S3_PORT`). |
-| `kafka` | `apache/kafka:4.4.0` | One KRaft node, no ZooKeeper, for ConsumeKafka/PublishKafka (branch `nifi-2-12`). NiFi reaches it at `kafka:9092`; the host at `localhost:9094` (`KAFKA_PORT`), which the broker advertises on its EXTERNAL listener, so the container and host port are the same number. NiFi 2.12.0 bundles `kafka-clients` 4.3.1. |
+| `kafka` | `apache/kafka:4.4.0` | One KRaft node, no ZooKeeper, for ConsumeKafka/PublishKafka. NiFi reaches it at `kafka:9092`; the host at `localhost:9094` (`KAFKA_PORT`), which the broker advertises on its EXTERNAL listener, so the container and host port are the same number. NiFi 2.12.0 bundles `kafka-clients` 4.3.1. |
 | `alloy` | `grafana/alloy:v1.23.0` | OTLP receiver (4317 gRPC, 4318 HTTP), forwards traces to Tempo. `docker/alloy/config.alloy` |
 | `tempo` | `grafana/tempo:2.10.11` | Trace storage, single binary, data in tmpfs. `docker/tempo/tempo.yaml` |
 | `grafana` | `grafana/grafana:13.4.0` | Explore traces. Anonymous admin, Tempo datasource provisioned. |
@@ -63,13 +81,13 @@ REST API and read spans back from Tempo. Container logs are written to `build/in
 | `extensionOptionsAreReadFromConfiguration` | The extension logs the three option values it read; they are the non-default ones from `bootstrap-otel.conf`. |
 | `listenHttpContinuesTheCallersTrace` | `external-propagation-thread-prefixes=Listen`: a POST with a `traceparent` header to ListenHTTP gives a span named `Listen` (the prefix) in the caller's trace, followed by the next processor's span. |
 | `splitsOfAProcessorInUseLinksProcessorsAreLinkedNotNested` | `use-links-processors=SplitText`: each of the 3 splits is a root span in its own trace with a link to the original trace. |
-| `kafkaConsumeContinuesTheTraceOfTheProducerFromTheRecordHeaders` | Branch `nifi-2-12`. A record with `traceparent`/`tracestate` headers: the ConsumeKafka span is a child of the producer's span in the producer's trace (tracestate kept), no links; LogAttribute continues it. |
+| `kafkaConsumeContinuesTheTraceOfTheProducerFromTheRecordHeaders` | A record with `traceparent`/`tracestate` headers: the ConsumeKafka span is a child of the producer's span in the producer's trace (tracestate kept), no links; LogAttribute continues it. |
 | `kafkaConsumeOfRecordsFromSeveralTracesIntoOneFlowFileLinksToEachOfThem` | Three records from three traces in one poll, written to one flow file (DEMARCATOR with `Header Name Pattern` `app-.*`, see "Kafka"): the ConsumeKafka span has no parent, is in none of the three traces, and links to each of the three producer contexts. |
 | `kafkaConsumeOfARecordWithoutTraceContextStartsANewTrace` | Control: a record without headers gives a root ConsumeKafka span, no links. Passes without the Kafka instrumentation; shows the Kafka flow works. |
 | `kafkaPublishPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | GenerateFlowFile -> PublishKafka -> LogAttribute: the published record's `traceparent` header has the flow's trace id, and the producer span (from the header) is a descendant of the Generate span. Passes with and without the Kafka instrumentation. |
 | `kafkaPublishFromAProcessorWithoutASpanStillPutsTheTraceContextOfTheFlowFileIntoTheRecordHeaders` | Same, PublishKafka named with `NoOTEL` (no span of its own): the record must still carry the flow's trace id and the producer span must be a child of the Generate span. |
 
-### Kafka (branch `nifi-2-12`)
+### Kafka
 
 Test setup: a `kafka` service in `docker/compose.yml`, a `KafkaBroker` test client, the flows `kafka-consume`,
 `kafka-consume-batch`, `kafka-publish` and `kafka-publish-no-otel` in `Flows.java` (also usable with
@@ -145,19 +163,20 @@ The first two failed before the fix (the thread kept one of the flow file spans 
 are fixed, so the `ConcurrentHashMap` order, and with it the failure, is the same on every run. A tracer provider without a
 span processor hands out no-op tracers (spans never record), so the test gives it a do-nothing processor.
 
-## Temporary change: Java 8 bytecode
+## Bytecode version
 
-`compileJava` uses `options.release.set(8)` (was 25). NiFi 1.22.0 runs on Java 11 (checked in the image:
-Temurin 11.0.19), so Java 25 bytecode cannot load. Java 8 bytecode runs on Java 11 and matches NiFi 1.x's
-minimum. `javac` 25 prints "source value 8 is obsolete" warnings. On branch `nifi-2-12` this is release 21 instead
-(see the next section); NiFi 2.12.0 runs Java 21, not 25.
+The build runs on Java 25, but the JAR has to load in NiFi's JVM, so `compileJava` sets an older `options.release`:
 
-## Branch `nifi-2-12`: moving to NiFi 2.12.0 (stacked on `develop`)
+- 2.0.X: release 21. NiFi 2.12.0 runs Java 21, not 25.
+- 1.4.1: release 8. NiFi 1.22.0 runs on Java 11 (checked in the image: Temurin 11.0.19), and Java 8 is NiFi 1.x's minimum.
+
+## 2.0.0: moving to NiFi 2.12.0 (pull request #2, branch `nifi-2-12`)
 
 Changes:
 
-- Packages renamed `...instrumentation.nifi.v1_22_0` -> `v2_12_0` (main and test; `git mv`, so history follows). The
-  instrumentation module names (`nifi`, `nifi-kafka`) carry no version and are unchanged.
+- Packages renamed `...instrumentation.nifi.v1_22_0` -> `v2` (main and test; `git mv`, so history follows; the reason for
+  `v2` is in "Supported NiFi versions"). The instrumentation module names (`nifi`, `nifi-kafka`) carry no version and are
+  unchanged.
 - `build.gradle`: one constant, `versions.nifi = "2.12.0"`, used by every NiFi dependency (also the test NAR and the
   muzzle block). `docker/compose.yml` still names the image by hand: change both together.
 - `build.gradle`: `nifi-api`, `nifi-framework-core-api`, `nifi-repository-models` and the test NAR's `nifi-api` from
@@ -215,13 +234,13 @@ Test failures found on the first run, and their causes (all were test setup, not
 
 ## Status
 
-- [x] Stack comes up and `./gradlew integrationTest` passes (9 tests, ~2.5 min; on branch `nifi-2-12` 14 tests including
-  5 Kafka tests, ~5 min). `build` and CI do not run it.
+- [x] Stack comes up and `./gradlew integrationTest` passes (14 tests including 5 Kafka tests, ~5 min; 1.4.1 has
+  9 tests, ~2.5 min). `build` and CI do not run it.
 - [x] The three config options are read from configuration (log line test). Behavior is tested for
   `external-propagation-thread-prefixes` and `use-links-processors`.
 - [x] `external-propagation-processors` is tested (see "external-propagation-processors" below).
 - [ ] Not covered yet: processors that use `session.get(int)`/`get(FlowFileFilter)`, merge/split, clone,
-  Kafka processors, error status from `ComponentLog.error`.
+  error status from `ComponentLog.error`.
 
 ## Configuration options
 
@@ -317,12 +336,12 @@ Three things, kept basic:
 | `ci.yml` | push to `main` or `develop`, pull requests, manual | calls `build.yml` |
 | `release.yml` | **manual only** ("Run workflow", never automatically) | calls `build.yml`, then `gh release create` with the JAR, `trivy-report.txt` and `trivy-report.json`. Inputs: `tag` (must be `v` + the version in `build.gradle`, checked against the JAR name) and `draft` (default true). The tag is created on the commit the workflow runs on. |
 
-- **No release has been made.** Nothing runs `release.yml` except a person starting it.
+- **Releases:** `v1.4.1` (2026-12-28) is the first one. Nothing runs `release.yml` except a person starting it.
 - **Trivy findings are reported, never fail the build** (`--exit-code 0`). To gate on them later: change it to
   `--exit-code 1` in `build.yml` (decide what to do with unfixable findings first).
 - **Use `trivy rootfs`, not `trivy fs`.** Checked with Trivy v0.77.0 on the real JAR: `trivy fs` (file or directory)
   skips JARs, prints `Supported files for scanner(s) not found` and a clean-looking empty report. `trivy rootfs` finds the
-  bundled Java packages (40 on `develop` with NiFi 1.22.0, 28 on `nifi-2-12`). The scan step fails if the JSON has no
+  bundled Java packages (40 in 1.4.1 with NiFi 1.22.0, 28 with NiFi 2.12.0). The scan step fails if the JSON has no
   `lang-pkgs` result, so an empty scan cannot pass as clean.
 - **Pinned to full commit SHAs** (version in a comment): `actions/checkout` v7.0.1, `actions/setup-java` v6.3.0,
   `gradle/actions/setup-gradle` v6.5.0, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2. Trivy runs
@@ -346,11 +365,16 @@ Three things, kept basic:
   `setup-java`, `setup-gradle`, `upload-artifact`/`download-artifact` and the Trivy container all work on this SHA-256
   repository. The artifacts were downloaded with `gh run download` and checked: `extension-jar` is byte-identical to a local
   `./gradlew build` of the same commit; `trivy-report` lists the 40 Java packages and the same 7 HIGH CVEs (text and JSON agree).
-  Not exercised yet: `release.yml` (see TODO).
+- **First release on GitHub** (`v1.4.1`, 2026-12-28, run 52313582305 on `main` at `04136c6`): all four jobs passed. The run made
+  a draft with the JAR and both Trivy reports; their checksums match GitHub's. The draft has no tag: GitHub created
+  `v1.4.1` (a lightweight tag on `04136c6`) when the draft was published. So releases work on this SHA-256 repository.
+- **Release notes** are generated (Trivy summary and pull request list); `release.yml` does not read `CHANGELOG.md`. For
+  1.4.1 the changelog section was added to the draft by hand (`gh release edit <tag> --notes-file <file>`) before
+  publishing (`gh release edit <tag> --draft=false`).
 
-**Latest scan result** (branch `nifi-2-12`, NiFi 2.12.0; JAR `otel-nifi-extension-1.4.0-all.jar`, 28 Java packages; Trivy
-0.77.0; the `scan` step run locally on 2026-12-18 after the Jackson override below): **0 CRITICAL, 0 HIGH**. Trivy saw
-`jackson-core` 2.22.3, `jackson-databind` 2.22.3 and `jackson-annotations` 2.22 in the JAR.
+**Latest scan result** (NiFi 2.12.0; JAR `otel-nifi-extension-2.0.0-all.jar`; Trivy 0.77.0; CI run 52314597968 of pull
+request #2 on 2026-12-28): **0 CRITICAL, 0 HIGH**. In the local scan of 2026-12-18 Trivy saw `jackson-core` 2.22.3,
+`jackson-databind` 2.22.3 and `jackson-annotations` 2.22 in the JAR.
 
 **Jackson override (temporary).** Before it, the same scan found **0 CRITICAL, 4 HIGH**, all in the bundled Jackson 2.22.2:
 
@@ -370,11 +394,10 @@ version, never lower it. **Revisit the override when `versions.nifi` is updated:
 >= 2.22.3, remove the constraints and `jacksonOverride`; if it brings in an older one, scan first and keep or adjust
 the override. `jackson-annotations` is not overridden (not reported; 2.22 is its version for 2.22.x).
 
-History: on `develop` (NiFi 1.22.0) the same scan found 0 CRITICAL and 7 HIGH in Jackson 2.15.2 (2 in `jackson-core`,
-5 in `jackson-databind`) and 40 Java packages. The move to NiFi 2.12.0 changed the Jackson version and the findings.
+History: release 1.4.1 (NiFi 1.22.0) has 0 CRITICAL and 7 HIGH in Jackson 2.15.2 (2 in `jackson-core`, 5 in
+`jackson-databind`) and 40 Java packages. The move to NiFi 2.12.0 changed the Jackson version and the findings.
 The count depends on Trivy's vulnerability database on the day, so it can change without a code change: the job log, the
-job summary and the `trivy-report` artifact of the latest run are the current truth. **Re-run and update this section
-when `nifi-2-12` is merged.**
+job summary and the `trivy-report` artifact of the latest run are the current truth.
 
 ## Branch rules (GitHub rulesets)
 
@@ -415,9 +438,9 @@ repos/bookworm-jimm/otel-nifi-extension/rulesets`). Rulesets are free for public
 
 `release.yml` starts with a `check-branch` job that fails unless the run is on `refs/heads/main`; the build and the release
 need it, so a run from another branch or a tag stops before anything is built or created. Chosen in the "Use workflow
-from" box when starting the run. The script was tested locally for `main`, `develop` and a tag. **Not run on GitHub yet:**
-a `workflow_dispatch` only works for a workflow file on the default branch, so it can be started only after the file is on
-`main` (see TODO). Limitation: a person with write access could start a copy of the workflow edited on their own branch.
+from" box when starting the run. The script was tested locally for `main`, `develop` and a tag. On GitHub it let the
+1.4.1 release from `main` through; that it stops a run from another branch is not checked there yet (see TODO).
+Limitation: a person with write access could start a copy of the workflow edited on their own branch.
 The rules above do not prevent that. Hardening if needed: a `release` environment that only `main` may deploy to, with a
 required reviewer, and the release job using it.
 
@@ -428,22 +451,19 @@ required reviewer, and the release job using it.
 
 ## TODO
 
-- [ ] Kafka on branch `nifi-2-12`: Processing Strategy RECORD is not supported (the flow file span starts before the
-  records are read) and not tested. `develop` (NiFi 1.22) still has the old, 1.x Kafka instrumentation; it is replaced
-  only when this branch is merged.
-
-- [ ] After the pull request into `main` is merged: start `release.yml` from `develop` with a made-up tag (it must stop
-  in `check-branch`; the tag would not match the JAR version either, so nothing can be created), to check the
-  branch guard on GitHub.
-- [ ] `release.yml` has never run, so creating a tag and a release (`gh release create --target <sha>`) on this SHA-256
-  repository is unverified. Check it with the first release, which is a draft by default. Pull requests, Dependabot and
-  code scanning on a SHA-256 repository are not verified either (GitHub's SHA-256 support is a preview).
+- [ ] Kafka: Processing Strategy RECORD is not supported (the flow file span starts before the records are read) and not
+  tested.
+- [ ] Start `release.yml` from `develop` with a made-up tag (it must stop in `check-branch`; the tag would not match the
+  JAR version either, so nothing can be created), to check the branch guard on GitHub.
+- [x] Creating a tag and a release with `release.yml` works on this SHA-256 repository (first release, `v1.4.1`; see "CI").
+  Pull requests work too.
+- [ ] Dependabot and code scanning are not verified on a SHA-256 repository (GitHub's SHA-256 support is a preview).
 - [ ] Jackson override (see "Latest scan result"): `build.gradle` forces `jackson-core` and `jackson-databind` to 2.22.3
   because the NiFi 2.12.0 dependencies bring in 2.22.2 with 4 HIGH vulnerabilities. Revisit it when the NiFi version is
   updated. Open question: the extension does not use Jackson itself, so the JAR may not need to bundle it at all (NiFi
-  provides its own at run time); not tried. (On `develop`, with NiFi 1.22.0: Jackson 2.15.2, 7 HIGH, not overridden.)
+  provides its own at run time); not tried. (Release 1.4.1, with NiFi 1.22.0: Jackson 2.15.2, 7 HIGH, not overridden.)
 
-## Trial run against NiFi 2.12.0 (history: not adopted on `develop`; adopted on branch `nifi-2-12`)
+## Trial run against NiFi 2.12.0 (history; adopted in 2.0.0, see "2.0.0: moving to NiFi 2.12.0" for the current state)
 
 Only `docker/compose.yml` was changed for the trial (image `apache/nifi:2.12.0`, Java 21.0.12, agent 2.34.0,
 extension built as is). Result: the agent and the extension load with no errors, and 6 of 7 integration tests pass.
