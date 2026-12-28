@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# End the demo: remove the byte-budget flow (and its bucket) and stop the docker/compose.yml stack.
+#   scripts/demo-down       stop the stack
+#   scripts/demo-down -v    also delete the stack's volumes
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scripts/nifi-flows delete byte-budget || echo "Could not remove the flow (NiFi not running?), stopping the stack anyway"
+docker compose -f docker/compose.yml down "$@"

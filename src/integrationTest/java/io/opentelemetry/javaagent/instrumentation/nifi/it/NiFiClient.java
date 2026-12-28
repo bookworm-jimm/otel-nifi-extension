@@ -181,6 +181,153 @@ final class NiFiClient {
                     "selectedRelationships", List.of(relationship))));
   }
 
+  /**
+   * A connection with several relationships and extra settings of the connection component, for example
+   * {@code prioritizers} or {@code backPressureObjectThreshold}.
+   */
+  void connect(
+      String groupId,
+      Processor source,
+      Processor destination,
+      List<String> relationships,
+      Map<String, Object> settings) {
+    Map<String, Object> component = new java.util.LinkedHashMap<>(settings);
+    component.put("source", Map.of("id", source.id(), "groupId", groupId, "type", "PROCESSOR"));
+    component.put("destination", Map.of("id", destination.id(), "groupId", groupId, "type", "PROCESSOR"));
+    component.put("selectedRelationships", relationships);
+    call(
+        "POST",
+        "/nifi-api/process-groups/" + groupId + "/connections",
+        Map.of("revision", Map.of("version", 0), "component", component));
+  }
+
+  /** Creates a parameter context with the given parameters (name -> value, not sensitive). Returns its id. */
+  String createParameterContext(String name, Map<String, String> parameters) {
+    return call(
+            "POST",
+            "/nifi-api/parameter-contexts",
+            Map.of(
+                "revision", Map.of("version", 0),
+                "component", Map.of("name", name, "parameters", parameterEntities(parameters))))
+        .get("id")
+        .asText();
+  }
+
+  private static List<Map<String, Object>> parameterEntities(Map<String, String> parameters) {
+    List<Map<String, Object>> entities = new ArrayList<>();
+    parameters.forEach(
+        (key, value) ->
+            entities.add(
+                Map.of("parameter", Map.of("name", key, "value", value, "sensitive", false))));
+    return entities;
+  }
+
+  /** Makes the process group use the parameter context. */
+  void setGroupParameterContext(String groupId, String parameterContextId) {
+    int version =
+        call("GET", "/nifi-api/process-groups/" + groupId, null).path("revision").path("version").asInt();
+    call(
+        "PUT",
+        "/nifi-api/process-groups/" + groupId,
+        Map.of(
+            "revision", Map.of("version", version),
+            "component", Map.of("id", groupId, "parameterContext", Map.of("id", parameterContextId))));
+  }
+
+  /**
+   * Changes parameter values and waits until NiFi has applied them. NiFi stops and restarts the
+   * components that use a parameter that changes.
+   */
+  void updateParameters(String parameterContextId, Map<String, String> parameters) {
+    int version =
+        call("GET", "/nifi-api/parameter-contexts/" + parameterContextId, null)
+            .path("revision")
+            .path("version")
+            .asInt();
+    String path = "/nifi-api/parameter-contexts/" + parameterContextId + "/update-requests";
+    String requestId =
+        call(
+                "POST",
+                path,
+                Map.of(
+                    "revision", Map.of("version", version),
+                    "component",
+                        Map.of(
+                            "id", parameterContextId,
+                            "parameters", parameterEntities(parameters))))
+            .path("request")
+            .get("requestId")
+            .asText();
+    for (int i = 0; i < 600; i++) {
+      JsonNode request = call("GET", path + "/" + requestId, null).path("request");
+      if (request.path("complete").asBoolean()) {
+        call("DELETE", path + "/" + requestId, null);
+        if (!request.path("failureReason").isMissingNode() && !request.path("failureReason").isNull()) {
+          throw new IllegalStateException("Parameter update failed: " + request.path("failureReason").asText());
+        }
+        return;
+      }
+      sleep(250);
+    }
+    throw new IllegalStateException("Parameter update of " + parameterContextId + " did not finish");
+  }
+
+  /** Removes the parameter context with this name, if there is one (no group may use it any more). */
+  void deleteParameterContext(String name) {
+    for (JsonNode context :
+        call("GET", "/nifi-api/flow/parameter-contexts", null).path("parameterContexts")) {
+      if (context.path("component").path("name").asText().equals(name)) {
+        String id = context.get("id").asText();
+        int version =
+            call("GET", "/nifi-api/parameter-contexts/" + id, null).path("revision").path("version").asInt();
+        call("DELETE", "/nifi-api/parameter-contexts/" + id + "?version=" + version, null);
+      }
+    }
+  }
+
+  /** The id of the parameter context with this name. */
+  String parameterContextId(String name) {
+    for (JsonNode context :
+        call("GET", "/nifi-api/flow/parameter-contexts", null).path("parameterContexts")) {
+      if (context.path("component").path("name").asText().equals(name)) {
+        return context.get("id").asText();
+      }
+    }
+    throw new IllegalStateException("No parameter context named " + name);
+  }
+
+  /** FlowFiles the processor took in during the last five minutes (NiFi's status window). */
+  long flowFilesIn(String groupId, String processorName) {
+    return processorSnapshot(groupId, processorName).path("flowFilesIn").asLong();
+  }
+
+  /** FlowFiles the processor sent out during the last five minutes (NiFi's status window). */
+  long flowFilesOut(String groupId, String processorName) {
+    return processorSnapshot(groupId, processorName).path("flowFilesOut").asLong();
+  }
+
+  private JsonNode processorSnapshot(String groupId, String processorName) {
+    for (JsonNode status :
+        call("GET", "/nifi-api/flow/process-groups/" + groupId + "/status", null)
+            .path("processGroupStatus")
+            .path("aggregateSnapshot")
+            .path("processorStatusSnapshots")) {
+      if (status.path("processorStatusSnapshot").path("name").asText().equals(processorName)) {
+        return status.path("processorStatusSnapshot");
+      }
+    }
+    throw new IllegalStateException("No processor named " + processorName + " in group " + groupId);
+  }
+
+  /** FlowFiles waiting in the queues of the process group and its children. */
+  long queuedFlowFiles(String groupId) {
+    return call("GET", "/nifi-api/flow/process-groups/" + groupId + "/status", null)
+        .path("processGroupStatus")
+        .path("aggregateSnapshot")
+        .path("flowFilesQueued")
+        .asLong();
+  }
+
   Optional<String> findChildGroup(String parentId, String name) {
     for (JsonNode group :
         call("GET", "/nifi-api/process-groups/" + parentId + "/process-groups", null)
@@ -217,6 +364,26 @@ final class NiFiClient {
       }
     }
     return errors;
+  }
+
+  /**
+   * The system diagnostics of NiFi: heap, garbage collection, threads and repositories. {@code nodewise} adds one
+   * snapshot per node in a cluster.
+   */
+  JsonNode systemDiagnostics() {
+    return call("GET", "/nifi-api/system-diagnostics?nodewise=true", null).path("systemDiagnostics");
+  }
+
+  /** Moves the processor on the canvas (x to the right, y down, in pixels). */
+  void setProcessorPosition(String processorId, double x, double y) {
+    int version =
+        call("GET", "/nifi-api/processors/" + processorId, null).path("revision").path("version").asInt();
+    call(
+        "PUT",
+        "/nifi-api/processors/" + processorId,
+        Map.of(
+            "revision", Map.of("version", version),
+            "component", Map.of("id", processorId, "position", Map.of("x", x, "y", y))));
   }
 
   /** State is RUNNING, STOPPED or RUN_ONCE. RUN_ONCE fails with 409 while the processor is busy. */

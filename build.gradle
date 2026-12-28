@@ -179,12 +179,23 @@ dependencies {
   integrationTestImplementation("org.apache.kafka:kafka-clients:4.4.0")
   integrationTestImplementation("software.amazon.awssdk:s3:2.61.2")
   integrationTestImplementation("software.amazon.awssdk:url-connection-client:2.61.2")
+  // Byte-budget flow: sample Avro data for the bucket, and a Redis client to watch the ledger of docker/compose.yml
+  integrationTestImplementation("org.apache.avro:avro:1.12.0")
+  integrationTestImplementation("redis.clients:jedis:5.2.0")
   integrationTestImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
   integrationTestRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
 }
 
 dependencies {
   itProcessorCompileOnly("org.apache.nifi:nifi-api:${versions.nifi}")
+  // Byte-budget flow: the controller service uses NiFi's Redis connection pool (its API NAR is the parent of the
+  // test NAR) and spring-data-redis, which that NAR provides at runtime.
+  itProcessorCompileOnly("org.apache.nifi:nifi-redis-service-api:${versions.nifi}")
+  itProcessorImplementation("org.apache.nifi:nifi-utils:${versions.nifi}") {
+    // provided by NiFi itself; a second copy in the NAR breaks class loading
+    exclude group: "org.apache.nifi", module: "nifi-api"
+    exclude group: "org.slf4j", module: "slf4j-api"
+  }
   itProcessorImplementation(platform("io.opentelemetry:opentelemetry-bom:${versions.opentelemetrySdk}"))
   // Bundled in the NAR: the agent instruments the OpenTelemetry API wherever it is loaded.
   itProcessorImplementation("io.opentelemetry:opentelemetry-api")
@@ -208,7 +219,10 @@ tasks.register("itProcessorNar", Jar) {
     attributes(
         "Nar-Id": "otel-it-processors-nar",
         "Nar-Group": project.group,
-        "Nar-Version": project.version)
+        "Nar-Version": project.version,
+        "Nar-Dependency-Group": "org.apache.nifi",
+        "Nar-Dependency-Id": "nifi-redis-service-api-nar",
+        "Nar-Dependency-Version": versions.nifi)
   }
   into("NAR-INF/bundled-dependencies") {
     from(tasks.named("itProcessorJar"))

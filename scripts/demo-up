@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Start the docker/compose.yml stack and the byte-budget flow for the demo. Safe to run again: running services and
+# an existing flow are left alone. Stop everything with scripts/demo-down.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+nifi_url="${NIFI_URL:-http://localhost:8080}"
+
+# the agent, the extension and the test processors that the NiFi container mounts
+./gradlew -q --console=plain stageDockerAssets 2> >(grep -v '^WARNING' >&2)
+docker compose -f docker/compose.yml up -d
+
+echo "Waiting for NiFi at $nifi_url (a minute or two) ..."
+deadline=$((SECONDS + 600))
+until curl -sf "$nifi_url/nifi-api/flow/about" >/dev/null; do
+  if ((SECONDS > deadline)); then
+    echo "NiFi did not come up in 10 minutes. See: docker compose -f docker/compose.yml logs nifi" >&2
+    exit 1
+  fi
+  sleep 5
+done
+
+scripts/nifi-flows provision byte-budget
+
+cat <<MSG
+
+Ready.
+  NiFi:     $nifi_url/nifi
+  Grafana:  ${GRAFANA_URL:-http://localhost:3000}   (dashboard "NiFi processor memory": ${GRAFANA_URL:-http://localhost:3000}/d/nifi-processor-memory)
+  Prometheus: ${PROMETHEUS_URL:-http://localhost:9090}
+Generate data with: scripts/demo-load
+Watch NiFi's heap and GC with: scripts/demo-watch
+MSG
