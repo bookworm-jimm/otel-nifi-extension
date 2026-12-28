@@ -1,4 +1,4 @@
-package io.opentelemetry.javaagent.instrumentation.nifi.v1_22_0;
+package io.opentelemetry.javaagent.instrumentation.nifi.v2;
 
 import org.apache.nifi.connectable.Connectable;
 import org.apache.nifi.processor.ProcessContext;
