@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.0.0
+
+For Apache NiFi 2.12.0 and later (Java 21). Changes from
+[#2](https://github.com/bookworm-jimm/otel-nifi-extension/pull/2).
+
+### Breaking
+
+- NiFi 1.x is not supported any more. Use 1.4.1 for NiFi 1.22.0.
+- The JAR contains Java 21 bytecode (before: Java 8).
+
+### Changed
+
+- Kafka tracing works with the NiFi 2.x processors `ConsumeKafka` and `PublishKafka`. It replaces the instrumentation of
+  the NiFi 1.x Kafka processors.
+  - `ConsumeKafka` continues the trace found in the record headers. A flow file made from records of several traces
+    (Processing Strategy `DEMARCATOR`) gets a link to each of them.
+  - `PublishKafka` writes the trace context of the flow file into the record headers, also when the processor has the
+    `NoOTEL` tag.
+- The local test stack runs NiFi 2.12.0 over plain HTTP and has an Apache Kafka broker. `scripts/nifi-flows` supports
+  Kafka flows.
+
+### Fixed
+
+- Publishing to Kafka no longer leaves the trace context of the flow file active on the NiFi thread.
+- The bundled Jackson is 2.22.3 (before: 2.15.2), without the HIGH vulnerabilities listed under 1.4.1.
+
+### Known issues
+
+- `ConsumeKafka` with Processing Strategy `RECORD` does not continue the trace from the record headers.
+
 ## 1.4.1
 
 For Apache NiFi 1.22.0. Changes from [#1](https://github.com/bookworm-jimm/otel-nifi-extension/pull/1).
